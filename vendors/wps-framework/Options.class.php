@@ -12,14 +12,22 @@ namespace WPS\core;
  */
 class Options
 {
+    private const DB_LOCK_RETRY_ATTEMPTS = 5;
+
+    private const DB_LOCK_RETRY_DELAY_US = 25000;
+
+    private const DB_DEADLOCK_ERROR_CODE = 1213;
+
+    private const DB_LOCK_WAIT_TIMEOUT_ERROR_CODE = 1205;
+
     private string $table_name;
+
+    private string $base_table_name;
 
     private Cache $cache;
 
-    public function __construct($context, $table_name, $cache_object = null)
+    public function __construct($context, $table_name, $cache_object = null, bool $create_table = true)
     {
-        global $wpdb;
-
         if ($cache_object and $cache_object instanceof Cache) {
             $this->cache = $cache_object;
         }
@@ -27,18 +35,13 @@ class Options
             $this->cache = wps_loaded($context) ? wps($context)->cache : new Cache($context);
         }
 
-        if (empty($table_name)) {
+        $this->base_table_name = (string)$table_name;
+
+        if (empty($this->base_table_name)) {
             wps_debug_log("WPS Framework >> Options has not defined table name");
         }
-        else {
-            if (!str_starts_with($table_name, $wpdb->prefix)) {
-                $table_name = $wpdb->prefix . $table_name;
-            }
-        }
 
-        $this->table_name = $table_name;
-
-        $this->maybe_create_options_table();
+        $this->switch_to_blog($create_table);
 
         wps_hook('init', function () use ($context) {
             CronActions::schedule("$context-clear-options", 'daily', function () {
@@ -93,8 +96,6 @@ class Options
 
     public function update($obj_id, $option, $value = false, $context = 'core', $expiration = 0, $container = null): bool
     {
-        global $wpdb;
-
         if (empty($option)) {
             return false;
         }
@@ -123,17 +124,7 @@ class Options
             $expiration += time();
         }
 
-        $result = $wpdb->query(
-            $wpdb->prepare("REPLACE INTO " . $this->table_name() . " (obj_id, context, item, value, container, expiration) VALUES (%s, %s, %s, %s, %s, %d)", $obj_id, $context, $option, $serialized_value, $container, $expiration)
-        );
-
-        if (!$result) {
-            return false;
-        }
-
-        $this->cache->set($obj_id . $option . $context, $value, 'db_cache', true);
-
-        return true;
+        return $this->add($obj_id, $option, $value, $context, $expiration, $container);
     }
 
     public function get($obj_id, $option, $context = 'core', $default = false, $cache = true)
@@ -198,8 +189,6 @@ class Options
 
     public function add($obj_id, $option, $value = false, string $context = 'core', int $expiration = 0, $container = null): bool
     {
-        global $wpdb;
-
         if (empty($option) or !$obj_id) {
             return false;
         }
@@ -216,9 +205,30 @@ class Options
             $value = clone $value;
         }
 
-        $serialized_value = maybe_serialize($value);
+        $container_sql = 'NULL';
+        $query_params = [
+            $obj_id,
+            $context,
+            $option,
+            maybe_serialize($value),
+        ];
 
-        $result = $wpdb->query($wpdb->prepare("REPLACE INTO " . $this->table_name() . " (obj_id, context, item, value, container, expiration) VALUES (%s, %s, %s, %s, %s, %d)", $obj_id, $context, $option, $serialized_value, $container, $expiration));
+        if ($container !== null) {
+            $container_sql = '%s';
+            $query_params[] = $container;
+        }
+
+        $query_params[] = $expiration;
+
+        global $wpdb;
+
+        $result = $this->execute_with_db_lock_retries(
+            $wpdb->prepare(
+                "REPLACE INTO " . $this->table_name() . " (obj_id, context, item, value, container, expiration)
+                VALUES (%s, %s, %s, %s, {$container_sql}, %d)",
+                ...$query_params
+            )
+        );
 
         if (!$result) {
             return false;
@@ -227,6 +237,123 @@ class Options
         $this->cache->set($obj_id . $option . $context, $value, 'db_cache', true);
 
         return true;
+    }
+
+    public function switch_to_blog(bool $create_table = false): void
+    {
+        global $wpdb;
+
+        $this->cache->switch_to_blog();
+
+        if ('' === $this->base_table_name) {
+            $this->table_name = '';
+
+            return;
+        }
+
+        $this->table_name = str_starts_with($this->base_table_name, $wpdb->prefix)
+            ? $this->base_table_name
+            : $wpdb->prefix . $this->base_table_name;
+
+        if ($create_table && '' !== $this->table_name) {
+            $this->maybe_create_options_table();
+        }
+    }
+
+    private function execute_with_db_lock_retries(string $sql)
+    {
+        global $wpdb;
+
+        $previous_suppress_errors = $wpdb->suppress_errors(true);
+
+        try {
+            for ($attempt = 0; $attempt < self::DB_LOCK_RETRY_ATTEMPTS; $attempt++) {
+                if ($attempt + 1 >= self::DB_LOCK_RETRY_ATTEMPTS) {
+                    $wpdb->suppress_errors($previous_suppress_errors);
+                }
+
+                $result = $wpdb->query($sql);
+
+                if ($result !== false) {
+                    return $result;
+                }
+
+                if (!$this->is_retryable_db_lock_error()) {
+                    return false;
+                }
+
+                if ($attempt + 1 >= self::DB_LOCK_RETRY_ATTEMPTS) {
+                    $this->report_db_lock_retry_issue($attempt, 0, true);
+                    return false;
+                }
+
+                $delay = $this->db_lock_retry_delay($attempt);
+                $this->report_db_lock_retry_issue($attempt, $delay, false);
+                usleep($delay);
+            }
+        }
+        finally {
+            $wpdb->suppress_errors($previous_suppress_errors);
+        }
+
+        return false;
+    }
+
+    private function db_lock_retry_delay(int $attempt): int
+    {
+        $delay = self::DB_LOCK_RETRY_DELAY_US * (2 ** $attempt);
+
+        return $delay + mt_rand(0, self::DB_LOCK_RETRY_DELAY_US);
+    }
+
+    private function is_retryable_db_lock_error(): bool
+    {
+        global $wpdb;
+
+        $error_code = $this->db_error_code();
+
+        if (in_array($error_code, [self::DB_DEADLOCK_ERROR_CODE, self::DB_LOCK_WAIT_TIMEOUT_ERROR_CODE], true)) {
+            return true;
+        }
+
+        $last_error = strtolower((string)$wpdb->last_error);
+
+        return str_contains($last_error, 'deadlock found') or str_contains($last_error, 'lock wait timeout');
+    }
+
+    private function db_error_code(): int
+    {
+        global $wpdb;
+
+        if (class_exists('\mysqli') and $wpdb->dbh instanceof \mysqli) {
+            return (int)mysqli_errno($wpdb->dbh);
+        }
+
+        return 0;
+    }
+
+    private function report_db_lock_retry_issue(int $attempt, int $delay_us, bool $exhausted): void
+    {
+        global $wpdb;
+
+        $message = sprintf(
+            'WPS Options database write encountered a retryable lock error on table "%s" (attempt %d/%d, errno %d: %s). %s',
+            $this->table_name(),
+            $attempt + 1,
+            self::DB_LOCK_RETRY_ATTEMPTS,
+            $this->db_error_code(),
+            $wpdb->last_error ?: 'unknown database lock error',
+            $exhausted
+                ? 'Retry attempts exhausted; the write was not completed.'
+                : sprintf('Retrying after %d microseconds.', $delay_us)
+        );
+
+        if (function_exists('wp_trigger_error')) {
+            wp_trigger_error(__METHOD__, $message, E_USER_WARNING);
+            return;
+        }
+
+        trigger_error($message, E_USER_WARNING);
     }
 
     public function remove_all($context, $option = '')
@@ -301,6 +428,22 @@ class Options
         }
 
         return $values;
+    }
+
+    public function count_all($option, $context = 'core'): int
+    {
+        global $wpdb;
+
+        if (empty($option)) {
+            return 0;
+        }
+
+        return (int)$wpdb->get_var($wpdb->prepare(
+            "SELECT COUNT(*) FROM " . $this->table_name() . " WHERE item = %s AND context = %s AND (expiration = 0 OR expiration >= %d)",
+            $option,
+            $context,
+            time()
+        ));
     }
 
     public function remove_by_id($id): bool

@@ -34,7 +34,8 @@ class UtilEnv
 
             $next_ver = array_shift($upgrades);
 
-            require_once $upgrade_path . "$next_ver.php";
+            // Each Multisite blog owns its schema and must execute the same migration file.
+            require $upgrade_path . "$next_ver.php";
 
             $current_ver = $next_ver;
         }
@@ -845,6 +846,27 @@ class UtilEnv
     public static function is_litespeed(): bool
     {
         return isset($_SERVER['SERVER_SOFTWARE']) and stristr($_SERVER['SERVER_SOFTWARE'], 'LiteSpeed') !== false;
+    }
+
+    /**
+     * Check whether server is OpenLiteSpeed.
+     *
+     * OpenLiteSpeed identifies itself with a more specific server signature, but
+     * remains part of the LiteSpeed family for backwards-compatible checks.
+     */
+    public static function is_openlitespeed(): bool
+    {
+        $server_type = defined('LITESPEED_SERVER_TYPE') ? strtoupper((string)LITESPEED_SERVER_TYPE) : '';
+        if (in_array($server_type, array('OLS', 'LITESPEED_SERVER_OLS'), true)) {
+            return true;
+        }
+
+        $edition = $_SERVER['LSWS_EDITION'] ?? getenv('LSWS_EDITION');
+        if (is_string($edition) and stristr($edition, 'OpenLiteSpeed') !== false) {
+            return true;
+        }
+
+        return isset($_SERVER['SERVER_SOFTWARE']) and stristr($_SERVER['SERVER_SOFTWARE'], 'OpenLiteSpeed') !== false;
     }
 
     /**

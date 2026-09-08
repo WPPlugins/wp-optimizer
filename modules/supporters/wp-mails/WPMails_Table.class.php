@@ -22,7 +22,7 @@ use WPS\core\UtilEnv;
  *
  * @see \WP_List_Table
  */
-class WPMails extends \WP_List_Table
+class WPMails extends \WPS\core\List_Table
 {
     private string $action_hook;
 
@@ -43,21 +43,6 @@ class WPMails extends \WP_List_Table
                 'screen'   => get_current_screen(),
             )
         );
-    }
-
-    public function display_tablenav($which)
-    {
-        ?>
-        <div class="tablenav <?php echo esc_attr($which); ?>">
-            <?php
-            $this->extra_tablenav($which);
-            if ('top' == $which) {
-                $this->search_box(__('Search', 'wpopt'), 'wpopt-mailLog');
-            }
-            $this->pagination($which);
-            ?>
-        </div>
-        <?php
     }
 
     public function search_box($text, $input_id)
@@ -146,7 +131,7 @@ class WPMails extends \WP_List_Table
 
     private function get_filtered_link($name = '', $value = ''): string
     {
-        $base_page_url = menu_page_url('wpopt-wp_mail', false);
+        $base_page_url = wps_module_panel_url('wp_mail');
 
         if (empty($name)) {
             return $base_page_url;
@@ -330,8 +315,8 @@ class WPMails extends \WP_List_Table
 
     public function get_items($use_limit = false)
     {
-        // get requested order and other filters from _wp_http_referer
-        parse_str(parse_url($_REQUEST['_wp_http_referer'] ?? '', PHP_URL_QUERY) ?: '', $request);
+        parse_str(parse_url($_REQUEST['_wp_http_referer'] ?? '', PHP_URL_QUERY) ?: '', $referrer_request);
+        $request = array_merge($referrer_request, $_REQUEST);
 
         $search_term = $this->get_search_term($request);
         $use_php_search_filter = $this->uses_unsafe_like_subquery_pattern($search_term);

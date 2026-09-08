@@ -31,23 +31,29 @@ class CronForModules
         $this->modules = wps($this->context)->moduleHandler->get_modules('cron', true);
 
         CronActions::handle("$this->context-cron", [$this, 'exec_cron']);
+
+        $this->sync_schedule();
     }
 
     public function cron_setting_validator($input, $filtering): array
     {
+        $input = is_array($input) ? $input : array();
         $schedules = array_keys(wp_get_schedules());
 
-        $valid = [];
+        $valid = $filtering ? wp_parse_args($input, $this->settings) : [];
+
+        $recurrence = (string)($input['recurrence'] ?? ($this->settings['recurrence'] ?? 'daily'));
+
+        $valid['active'] = $filtering ? !empty($input['active']) : isset($input['active']);
+        $valid['execution-time'] = StringHelper::sanitize_text((string)($input['execution-time'] ?? ($this->settings['execution-time'] ?? '01:00')));
+        $valid['recurrence'] = in_array($recurrence, $schedules, true) ? $recurrence : 'daily';
 
         if ($filtering) {
-            return $this->settings;
+            return $valid;
         }
 
-        $valid['active'] = isset($input['active']);
-        $valid['execution-time'] = StringHelper::sanitize_text($input['execution-time']);
-        $valid['recurrence'] = in_array($input['recurrence'], $schedules) ? $input['recurrence'] : 'daily';
-
-        $this->set_schedule($valid['execution-time'], $valid['recurrence']);
+        $this->settings = array_merge($this->settings, $valid);
+        $this->sync_schedule();
 
         foreach ($this->modules as $module) {
             $module_object = wps($this->context)->moduleHandler->get_module_instance($module);
@@ -64,6 +70,20 @@ class CronForModules
         }
 
         CronActions::schedule("$this->context-cron", $recurrence, [$this, 'exec_cron'], $time, true);
+    }
+
+    private function sync_schedule(): void
+    {
+        if (wp_doing_cron() || wp_doing_ajax()) {
+            return;
+        }
+
+        if (!$this->option('active')) {
+            $this->deactivate();
+            return;
+        }
+
+        $this->set_schedule($this->option('execution-time', '01:00'), $this->option('recurrence', 'daily'));
     }
 
     public function deactivate(): void
@@ -96,7 +116,7 @@ class CronForModules
 
     public function activate(): void
     {
-        $this->set_schedule($this->settings['execution-time'], $this->settings['recurrence']);
+        $this->sync_schedule();
     }
 
     public function exec_cron($args = array()): void

@@ -10,6 +10,7 @@ namespace WPOptimizer\modules;
 use WPS\core\Disk;
 use WPS\core\UtilEnv;
 use WPS\modules\Module;
+use WPOptimizer\core\Compatibility;
 use WPOptimizer\modules\supporters\Minify_CSS;
 use WPOptimizer\modules\supporters\Minify_HTML;
 use WPOptimizer\modules\supporters\Minify_JS;
@@ -25,13 +26,20 @@ class Mod_Minify extends Module
 
     protected string $context = 'wpopt';
 
+    public function cleanup(array $settings = array(), array $all_settings = array()): bool
+    {
+        Disk::delete(WPOPT_STORAGE . 'minify');
+
+        return true;
+    }
+
     public function minify($buffer)
     {
-        if (!UtilEnv::is_safe_buffering() or !$this->is_valid_buffer($buffer)) {
+        if (Compatibility::should_bypass_optimization() || !UtilEnv::is_safe_buffering() or !$this->is_valid_buffer($buffer)) {
             return $buffer;
         }
 
-        if (apply_filters("wpopt_allow_minify_html", $this->option('html.active'))) {
+        if (!Compatibility::buffer_contains_page_builder_markup($buffer) && apply_filters("wpopt_allow_minify_html", $this->option('html.active'))) {
 
             $buffer = Minify_HTML::minify($buffer, [
                     'comments'   => !$this->option('html.remove_comments', false),
@@ -45,6 +53,10 @@ class Mod_Minify extends Module
             $buffer = preg_replace_callback('#<script.*src=["\']([^"\']+)["\'].*></script>#iU', function ($matches) {
 
                 list($script, $original_url) = $matches;
+
+                if (Compatibility::is_optimization_sensitive_asset($original_url)) {
+                    return $script;
+                }
 
                 if (!str_contains($original_url, 'min') and str_starts_with($original_url, wps_core()->home_url)) {
 
@@ -79,6 +91,10 @@ class Mod_Minify extends Module
             $buffer = preg_replace_callback('#<link.*href=["\'\s]+([^"\']+)["\'\s]+.*/?>#iU', function ($matches) {
 
                 list($script, $original_url) = $matches;
+
+                if (Compatibility::is_optimization_sensitive_asset($original_url)) {
+                    return $script;
+                }
 
                 if (!str_contains($original_url, 'min') and str_starts_with($original_url, wps_core()->home_url) and str_contains($script, 'stylesheet')) {
 
@@ -204,17 +220,21 @@ class Mod_Minify extends Module
         require_once WPOPT_SUPPORTERS . '/minifier/Minify_CSS.class.php';
         require_once WPOPT_SUPPORTERS . '/minifier/Minify_JS.class.php';
 
-        ob_start([$this, "minify"]);
+        wps('wps')->services->get('html_output_buffer')->register(
+            'wpopt.minify',
+            array($this, 'minify'),
+            1000
+        );
     }
 
     protected function setting_fields($filter = ''): array
     {
         return $this->group_setting_fields(
                 $this->group_setting_fields(
-                        $this->setting_field(__('Minify HTML', 'wpopt'), "html.active", "checkbox"),
+                        $this->setting_field(__('Minify HTML', 'wpopt'), "html.active", "checkbox", ['default_value' => true]),
                         $this->setting_field(__('Remove Comments', 'wpopt'), "html.remove_comments", "checkbox", ['parent' => 'html.active']),
-                        $this->setting_field(__('Minify inline css', 'wpopt'), "html.minify_css", "checkbox", ['parent' => 'html.active']),
-                        $this->setting_field(__('Minify inline js', 'wpopt'), "html.minify_js", "checkbox", ['parent' => 'html.active']),
+                        $this->setting_field(__('Minify inline css', 'wpopt'), "html.minify_css", "checkbox", ['parent' => 'html.active', 'default_value' => true]),
+                        $this->setting_field(__('Minify inline js', 'wpopt'), "html.minify_js", "checkbox", ['parent' => 'html.active', 'default_value' => false]),
                 ),
                 $this->group_setting_fields(
                         $this->setting_field(__('Minify JavaScript', 'wpopt'), "js.active", "checkbox"),
@@ -229,19 +249,7 @@ class Mod_Minify extends Module
 
     protected function print_header(): string
     {
-        ob_start();
-        ?>
-        <h3 class="wps">
-            <block class="wps wps-block">
-                <h2><?php _e('Beta version.', 'wpopt'); ?></h2>
-                <p class="wps">
-                    <?php echo __('This module is under developing.'); ?><br>
-                    <?php echo __('Should work fine, but to be safe activate this feature only if you know what to do in case of bugs. ', 'wpopt'); ?>
-                </p>
-            </block>
-        </h3>
-        <?php
-        return ob_get_clean();
+        return '';
     }
 }
 

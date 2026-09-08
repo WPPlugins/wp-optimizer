@@ -9,7 +9,7 @@ namespace WPOptimizer\modules\supporters;
 
 use WPS\core\UtilEnv;
 
-class DB_List_Table extends \WP_List_Table
+class DB_List_Table extends \WPS\core\List_Table
 {
     /**
      * @var mixed|string|void
@@ -22,7 +22,7 @@ class DB_List_Table extends \WP_List_Table
     private $response_type;
 
     /** Class constructor */
-    public function __construct()
+    public function __construct(string $pagination_base_url = '')
     {
         $this->response_type = 'updated';
 
@@ -170,7 +170,7 @@ class DB_List_Table extends \WP_List_Table
 
         // security check!
         if (empty($_POST['_wpnonce']) || !UtilEnv::verify_nonce('bulk-' . $this->_args['plural'], $_POST['_wpnonce'])) {
-            wp_die('Security check failed!');
+            wp_die(esc_html__('Security check failed.', 'wpopt'));
         }
 
         wps('wpopt')->options->remove_all('cache', "get_tables_data");
@@ -203,7 +203,12 @@ class DB_List_Table extends \WP_List_Table
             $this->response_type = 'error';
         }
 
-        $this->response_message = "{$processed} / " . count($tables) . __(" tables where {$action_translators[$this->current_action()]} successfully!", 'wpopt');
+        $this->response_message = sprintf(
+            __('%1$s / %2$s tables were %3$s successfully!', 'wpopt'),
+            number_format_i18n($processed),
+            number_format_i18n(count($tables)),
+            $action_translators[$this->current_action()]
+        );
     }
 
     /**
@@ -272,12 +277,12 @@ class DB_List_Table extends \WP_List_Table
             }
 
             $items_to_display[] = array(
-                'table_name'  => $table['TABLE_NAME'] ?? __('Table Name N/D', 'wpopt'),
-                'table_rows'  => $table['TABLE_ROWS'] ?? __('Rows N/D', 'wpopt'),
-                'data_length' => $table['DATA_LENGTH'] ?? __('Length N/D', 'wpopt'),
-                'data_free'   => $table['DATA_FREE'] ?? __('N/D', 'wpopt'),
+                'table_name'  => $table['TABLE_NAME'] ?? __('Table name N/A', 'wpopt'),
+                'table_rows'  => $table['TABLE_ROWS'] ?? __('Rows N/A', 'wpopt'),
+                'data_length' => $table['DATA_LENGTH'] ?? __('Length N/A', 'wpopt'),
+                'data_free'   => $table['DATA_FREE'] ?? __('N/A', 'wpopt'),
                 'status'      => $status,
-                'engine'      => $table['ENGINE'] ?? __('Engine N/D', 'wpopt')
+                'engine'      => $table['ENGINE'] ?? __('Engine N/A', 'wpopt')
             );
         }
 

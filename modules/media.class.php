@@ -40,17 +40,12 @@ class Mod_Media extends Module
         $this->image_processor_loaded = true;
     }
 
-    public function media_lazyload_maker($buffer)
+    public function cleanup(array $settings = array(), array $all_settings = array()): bool
     {
-        if (!UtilEnv::is_safe_buffering()) {
-            return $buffer;
-        }
+        $this->status('orphan-media-scanner', 'paused');
+        $this->status('optimization', 'paused');
 
-        return preg_replace(
-            "#<img(?!.*?\bloading\b)([^']*?) src=['\"]([^'\"]*?)['\"]([^>]*?)>#",
-            "<img$1 src='$2' loading='lazy'$3>",
-            $buffer
-        );
+        return wpopt_cleanup_media_cron_hooks();
     }
 
     public function cron_setting_fields(): array
@@ -72,7 +67,9 @@ class Mod_Media extends Module
                 break;
 
             case 'scan-orphaned-media':
-                if (CronActions::schedule_function('orphaned_media_scanner_cron_handler', array($this, 'orphaned_media_scanner_cron_handler'), time(), [])) {
+                wpopt_remove_cron_hooks(array('orphaned_media_scanner_cron_handler'));
+
+                if (CronActions::schedule_function('orphaned_media_scanner_cron_handler', array($this, 'orphaned_media_scanner_cron_handler'), time())) {
                     $response = __('Orphaned media scanner is successfully started.', 'wpopt');
                 }
                 else {
@@ -82,18 +79,20 @@ class Mod_Media extends Module
 
             case 'pause-orphaned-media':
                 $this->status('orphan-media-scanner', 'paused');
+                wpopt_remove_cron_hooks(array('orphaned_media_scanner_cron_handler'));
                 $response = __('Orphaned media scanner is shutting down.', 'wpopt');
                 break;
 
             case 'reset-orphaned-media':
                 wps('wpopt')->options->remove_all('media', 'orphaned_media');
                 $this->status('orphan-media-scanner', 'paused');
+                wpopt_remove_cron_hooks(array('orphaned_media_scanner_cron_handler'));
                 $response = __('Orphaned media scanner has been successfully reset.', 'wpopt');
                 break;
 
             case 'pause-ipc-posts':
                 $this->status('optimization', 'paused');
-                CronActions::unschedule_function('ipc_scanner_cron_handler');
+                wpopt_remove_cron_hooks(array('ipc_scanner_cron_handler'));
                 $response = __('Media optimization scan is shutting down.', 'wpopt');
                 break;
 
@@ -108,7 +107,7 @@ class Mod_Media extends Module
 
             case 'reset-ipc-posts':
                 wps('wpopt')->options->remove_all('media', 'scan_media');
-                CronActions::unschedule_function('ipc_scanner_cron_handler');
+                wpopt_remove_cron_hooks(array('ipc_scanner_cron_handler'));
                 $this->status('optimization', 'paused');
                 $response = __('Media posts optimization has been successfully reset.', 'wpopt');
                 break;
@@ -143,7 +142,7 @@ class Mod_Media extends Module
             CronActions::schedule_function('orphaned_media_scanner_cron_handler', array($this, 'orphaned_media_scanner_cron_handler'), time() + 30);
         }
         else {
-            CronActions::unschedule_function('orphaned_media_scanner_cron_handler');
+            wpopt_remove_cron_hooks(array('orphaned_media_scanner_cron_handler'));
             $this->status('orphan-media-scanner', 'paused');
         }
     }
@@ -170,7 +169,7 @@ class Mod_Media extends Module
         ?>
         <block class="wps-options">
             <row class="wps-row">
-                <?php echo Graphic::icon('broom', 'wps-row-icon'); ?>
+                <?php echo Graphic::icon('media-cleaner', 'wps-row-icon'); ?>
                 <div class="wps-option">
                     <strong><?php _e('Scan orphaned media', 'wpopt'); ?></strong>
                     <span class="wps-option-description"><?php _e('Find uploaded files that are no longer referenced by WordPress content, then review the results before deleting anything.', 'wpopt'); ?></span>
@@ -225,7 +224,7 @@ class Mod_Media extends Module
             $table->prepare_items();
 
             ?>
-            <form method="post" action="<?php echo wps_module_panel_url($this->slug, "media-cleaner"); ?>">
+            <form class="wps-list-table-form wpopt-media-cleaner-form" method="post" action="<?php echo wps_module_panel_url($this->slug, "media-cleaner"); ?>">
                 <?php $table->display(); ?>
             </form>
             <?php
@@ -249,10 +248,10 @@ class Mod_Media extends Module
                     <strong><?php echo sprintf(__('Read related <a href="%s">FAQ</a>.', 'wpopt'), admin_url('admin.php?page=wpopt-faqs')) ?></strong>
                 </li>
                 <li>
-                    <strong><?php echo sprintf(__('Set up your optimization parameters <a href="%s">here</a>.', 'wpopt'), admin_url('admin.php?page=wpopt-modules-settings#settings-media')); ?></strong>
+                    <strong><?php echo sprintf(__('Set up your optimization parameters <a href="%s">here</a>.', 'wpopt'), wps_module_setting_url('wpopt', 'media')); ?></strong>
                 </li>
             </ul>
-            <strong><?php echo sprintf(__('Note that optimization will run in background and time required depends on number of media you have. <a href="%s">Cron</a> must be active.', 'wpopt'), admin_url('admin.php?page=wpopt-settings#settings-cron')); ?></strong>
+            <strong><?php echo sprintf(__('Note that optimization will run in background and time required depends on number of media you have. <a href="%s">Cron</a> must be active.', 'wpopt'), wps_admin_route_url('wpopt', 'setting-cron')); ?></strong>
         </notice>
         <block class="wps-options">
             <?php if (!extension_loaded('imagick')): ?>
@@ -323,12 +322,11 @@ class Mod_Media extends Module
         return (string)ob_get_clean();
     }
 
-    public function render_sub_modules(): void
+    public function render_sub_modules(bool $standalone = true): void
     {
         ?>
         <section class="wps-wrap wpopt-media-optimizer-page">
             <block class="wps">
-                <section class="wps-header"><h1>Media Optimizer</h1></section>
                 <?php
                 echo Graphic::generateHTML_tabs_panels(array(
                         array(
@@ -343,8 +341,8 @@ class Mod_Media extends Module
                             'id'                => 'media-cleaner',
                             'panel-title'       => __('Media cleaner', 'wpopt'),
                             'panel-description' => __('Find attachments that are no longer referenced and review them before removal.', 'wpopt'),
-                            'panel-icon'        => 'broom',
-                            'tab-icon'          => 'broom',
+                            'panel-icon'        => 'media-cleaner',
+                            'tab-icon'          => 'media-cleaner',
                             'callback'          => array($this, 'render_mediaCleaner_Panel')
                         ),
                         array(
@@ -386,7 +384,7 @@ class Mod_Media extends Module
             CronActions::schedule_function('ipc_scanner_cron_handler', array($this, 'ipc_scanner_cron_handler'), time() + 30);
         }
         else {
-            CronActions::unschedule_function('ipc_scanner_cron_handler');
+            wpopt_remove_cron_hooks(array('ipc_scanner_cron_handler'));
             $this->status('optimization', 'paused');
         }
     }
@@ -527,23 +525,14 @@ class Mod_Media extends Module
             $this->load_image_processor();
         }
 
-        if ($this->option('loading_lazy', false)) {
-
-            ob_start([$this, "media_lazyload_maker"]);
-        }
     }
 
     protected function setting_fields($filter = ''): array
     {
         return $this->group_setting_fields(
-
-            $this->group_setting_fields(
-                $this->setting_field(__('Force images to use browser built-in loading lazy advantages', 'wpopt'), "loading_lazy", "checkbox"),
-            ),
-
             $this->group_setting_fields(
                 $this->setting_field(__('Images optimization preferences', 'wpopt'), false, 'separator'),
-                $this->setting_field(__('Auto optimize uploads', 'wpopt'), 'auto_optimize_uploads', 'link', ['value' => ['text' => __('set it here', 'wpopt'), 'href' => admin_url('admin.php?page=wpopt-settings#settings-cron')]]),
+                $this->setting_field(__('Auto optimize uploads', 'wpopt'), 'auto_optimize_uploads', 'link', ['value' => ['text' => __('set it here', 'wpopt'), 'href' => wps_admin_route_url('wpopt', 'setting-cron')]]),
                 $this->setting_field(__('Use Imagick (if installed)', 'wpopt'), "use_imagick", "checkbox", ['default_value' => true]),
                 $this->setting_field(__('Optimization intensity', 'wpopt'), "quality", "range", [
                         'default_value' => 8,
@@ -565,7 +554,7 @@ class Mod_Media extends Module
                 $this->setting_field(__('Formats', 'wpopt'), false, 'separator'),
                 $this->setting_field(__('Convert all images to new webp format', 'wpopt'), "convert_to_webp", "checkbox", ['default_value' => false]),
                 $this->setting_field(__('Optimize JPG/JPEG', 'wpopt'), "format.jpg", "checkbox", ['default_value' => true]),
-                $this->setting_field(__('Optimize PNG', 'wpopt'), "format.png", "checkbox", ['default_value' => false]),
+                $this->setting_field(__('Optimize PNG', 'wpopt'), "format.png", "checkbox", ['default_value' => true]),
                 $this->setting_field(__('Optimize GIF', 'wpopt'), "format.gif", "checkbox", ['default_value' => true]),
                 $this->setting_field(__('Optimize WEBP', 'wpopt'), "format.webp", "checkbox", ['default_value' => true]),
                 $this->setting_field(__('Optimize other formats (tiff, heic, bmp)', 'wpopt'), "format.others", "checkbox", ['default_value' => false]),
@@ -595,4 +584,3 @@ class Mod_Media extends Module
 }
 
 return __NAMESPACE__;
-

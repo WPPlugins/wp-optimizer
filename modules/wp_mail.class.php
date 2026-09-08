@@ -13,7 +13,6 @@ use WPS\core\addon\Exporter;
 use WPS\core\CronActions;
 use WPS\core\Query;
 use WPS\core\RequestActions;
-use WPS\core\Rewriter;
 use WPS\core\StringHelper;
 use WPS\core\UtilEnv;
 use WPS\modules\Module;
@@ -26,13 +25,21 @@ class Mod_WP_Mail extends Module
 
     protected string $context = 'wpopt';
 
+    public function cleanup(array $settings = array(), array $all_settings = array()): bool
+    {
+        return wpopt_remove_cron_hooks(array('WPOPT-WP-Mails'));
+    }
+
+    public function activate(array $settings = array(), array $all_settings = array()): bool
+    {
+        $this->schedule_auto_clear(!empty($settings) ? $settings : $this->option());
+
+        return true;
+    }
+
     public function actions(): void
     {
-        if ($this->option('auto_clear', false)) {
-            CronActions::schedule("WPOPT-WP-Mails", DAY_IN_SECONDS, function () {
-                 Query::getInstance()->delete(['sent_date' => wps_time('mysql', WEEK_IN_SECONDS), 'compare' => '<'], WPOPT_TABLE_LOG_MAILS)->query();
-            }, '08:00');
-        }
+        $this->schedule_auto_clear($this->option());
 
         if (!is_admin() || !current_user_can('manage_options')) {
             return;
@@ -61,19 +68,27 @@ class Mod_WP_Mail extends Module
 
                     Query::getInstance()->tables(WPOPT_TABLE_LOG_MAILS)->action('TRUNCATE')->query();
 
-                    Rewriter::getInstance(admin_url('admin.php'))->add_query_args(array(
-                        'page'    => 'wpopt-wp_mail',
-                        'message' => 'wpopt-wpmails-data-erased',
-                    ))->redirect();
+                    wp_safe_redirect(add_query_arg('message', 'wpopt-wpmails-data-erased', wps_module_panel_url('wp_mail')));
+                    exit;
                     break;
             }
         });
     }
 
+    private function schedule_auto_clear(array $settings): void
+    {
+        if (empty($settings['auto_clear'])) {
+            wpopt_remove_cron_hooks(array('WPOPT-WP-Mails'));
+            return;
+        }
+
+        CronActions::schedule("WPOPT-WP-Mails", DAY_IN_SECONDS, function () {
+             Query::getInstance()->delete(['sent_date' => wps_time('mysql', WEEK_IN_SECONDS), 'compare' => '<'], WPOPT_TABLE_LOG_MAILS)->query();
+        }, '08:00');
+    }
+
     public function mail_logger($mail_info)
     {
-        global $wpdb;
-
         $original_mail_info = $mail_info;
 
         $mail_to = is_array($mail_info['to']) ? $mail_info['to'] : explode(',', $mail_info['to']);
@@ -91,20 +106,53 @@ class Mod_WP_Mail extends Module
         $allowed_html = wp_kses_allowed_html('post');
         $allowed_html['style'] = [];
 
-        $wpdb->insert(
-            WPOPT_TABLE_LOG_MAILS,
-            [
-                'to_email'         => implode(', ', $mail_to),
-                'subject'          => StringHelper::sanitize_text($mail_info['subject']),
-                'message'          => wp_kses($mail_info['message'], $allowed_html),
-                'headers'          => implode(',', (array)$mail_info['headers']),
-                'sent_date'        => current_time('mysql', 0),
-                'sent_date_gmt'    => current_time('mysql', 1),
-                'attachments_file' => implode(',', $attachedFiles),
-            ]
-        );
+        $this->insert_mail_log([
+            'to_email'         => implode(', ', $mail_to),
+            'subject'          => StringHelper::sanitize_text($mail_info['subject']),
+            'message'          => wp_kses($mail_info['message'], $allowed_html),
+            'headers'          => implode(',', (array)$mail_info['headers']),
+            'sent_date'        => current_time('mysql', 0),
+            'sent_date_gmt'    => current_time('mysql', 1),
+            'attachments_file' => implode(',', $attachedFiles),
+        ]);
 
         return $original_mail_info;
+    }
+
+    private function insert_mail_log(array $mail_log): bool
+    {
+        global $wpdb;
+
+        $sent_timestamp = strtotime($mail_log['sent_date']);
+        $sent_gmt_timestamp = strtotime($mail_log['sent_date_gmt']);
+
+        for ($attempt = 0; $attempt < 5; $attempt++) {
+            if ($attempt > 0) {
+                $mail_log['sent_date'] = date('Y-m-d H:i:s', $sent_timestamp + $attempt);
+                $mail_log['sent_date_gmt'] = date('Y-m-d H:i:s', $sent_gmt_timestamp + $attempt);
+            }
+
+            $inserted = $wpdb->query(
+                $wpdb->prepare(
+                    'INSERT IGNORE INTO `' . WPOPT_TABLE_LOG_MAILS . '`
+                    (`to_email`, `subject`, `message`, `headers`, `sent_date`, `sent_date_gmt`, `attachments_file`)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)',
+                    $mail_log['to_email'],
+                    $mail_log['subject'],
+                    $mail_log['message'],
+                    $mail_log['headers'],
+                    $mail_log['sent_date'],
+                    $mail_log['sent_date_gmt'],
+                    $mail_log['attachments_file']
+                )
+            );
+
+            if ($inserted) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public function set_up_phpmailer(PHPMailer $phpmailer): void
@@ -176,7 +224,7 @@ class Mod_WP_Mail extends Module
         );
     }
 
-    public function render_sub_modules(): void
+    public function render_sub_modules(bool $standalone = true): void
     {
         require_once WPOPT_SUPPORTERS . 'wp-mails/WPMails_Table.class.php';
 
@@ -187,25 +235,25 @@ class Mod_WP_Mail extends Module
         ?>
         <section class="wps-wrap">
             <block class="wps">
-                <section class="wps-header"><h1>WP Mails Log</h1></section>
                 <?php echo $this->render_mail_daily_chart($mail_series); ?>
                 <section class='wps'>
-                    <form method="GET" class="wps-list-table-form wpopt-mail-log-form" autocapitalize="off" autocomplete="off">
-                        <input type="hidden" name="page" value="<?php echo esc_attr($_REQUEST['page']); ?>"/>
+                    <form method="GET" action="<?php echo esc_url(admin_url('admin.php')); ?>" class="wps-list-table-form wpopt-mail-log-form" autocapitalize="off" autocomplete="off">
+                        <input type="hidden" name="page" value="<?php echo esc_attr(wps_admin_menu_slug('wpopt')); ?>"/>
+                        <input type="hidden" name="wps-page" value="module-wp_mail"/>
                         <?php $table->display(); ?>
                         <?php RequestActions::nonce_field($this->action_hook); ?>
                     </form>
                 </section>
             </block>
-            <block class="wps">
-                <row class="wps-inline">
+            <div class="wps wpopt-log-actions-panel" style="display:block;width:100%;box-sizing:border-box;margin-top:18px;padding:16px 18px;border:1px solid #dbe7f4;border-radius:10px;background:#ffffff;">
+                <div class="wps-inline wpopt-log-actions-row" style="display:flex;flex-wrap:wrap;align-items:center;gap:10px 12px;margin:0;">
                     <strong>Actions:</strong>
                     <a href="<?php RequestActions::get_url($this->action_hook, 'reset', false, true); ?>"
                        class="wps wps-button wpopt-btn is-danger">
                         <?php _e('Reset Log', 'wpopt') ?>
                     </a>
-                </row>
-            </block>
+                </div>
+            </div>
         </section>
         <?php
     }
@@ -357,31 +405,25 @@ class Mod_WP_Mail extends Module
         return $this->group_setting_fields(
 
             $this->group_setting_fields(
-                $this->setting_field(__('General', 'wpopt'), false, "separator"),
-                $this->setting_field(__('Configuration Override', 'wpopt'), "active", "checkbox"),
-                $this->setting_field(__('Mails logging', 'wpopt'), "log-mail", "checkbox", ['default_value' => true]),
-                $this->setting_field(__('Delete mails older then a week', 'wpopt'), "auto_clear", "checkbox"),
-            ),
-
-            $this->group_setting_fields(
                 $this->setting_field(__('Server Conf', 'wpopt'), false, "separator"),
+                $this->setting_field(__('Configuration Override', 'wpopt'), "active", "checkbox"),
                 $this->setting_field(__('Host', 'wpopt'), "server.host", "text"),
                 $this->setting_field(__('Port', 'wpopt'), "server.port", "numeric", ['default_value' => 465]),
-                $this->setting_field(__('Port', 'wpopt'), "server.timeout", "numeric", ['default_value' => 10]),
-            ),
-
-            $this->group_setting_fields(
+                $this->setting_field(__('Timeout', 'wpopt'), "server.timeout", "numeric", ['default_value' => 10]),
                 $this->setting_field(__('SMTP', 'wpopt'), false, "separator"),
                 $this->setting_field(__('Enable', 'wpopt'), "smtp.active", "checkbox"),
                 $this->setting_field(__('Username', 'wpopt'), "smtp.username", "text", ['parent' => 'smtp.active']),
                 $this->setting_field(__('Password', 'wpopt'), "smtp.password", "text", ['parent' => 'smtp.active']),
                 $this->setting_field(__('Encryption', 'wpopt'), "smtp.encryption", "dropdown", ['parent' => 'smtp.active', 'list' => ['ssl', 'tls', ''], 'default_value' => 'ssl']),
                 $this->setting_field(__('AutoTLS', 'wpopt'), "smtp.autotls", "text", ['parent' => 'smtp.active', 'default_value' => false]),
+                $this->setting_field(__('SSL', 'wpopt'), false, "separator"),
+                $this->setting_field(__('Allow self signed ssl certificate', 'wpopt'), "ssl.self-signed", "checkbox", ['default_value' => false, 'risk' => 'danger']),
             ),
 
             $this->group_setting_fields(
-                $this->setting_field(__('SSL', 'wpopt'), false, "separator"),
-                $this->setting_field(__('Allow self signed ssl certificate', 'wpopt'), "ssl.self-signed", "checkbox", ['default_value' => false]),
+                $this->setting_field(__('General', 'wpopt'), false, "separator"),
+                $this->setting_field(__('Mails logging', 'wpopt'), "log-mail", "checkbox", ['default_value' => true]),
+                $this->setting_field(__('Delete mails older then a week', 'wpopt'), "auto_clear", "checkbox"),
             )
         );
     }
