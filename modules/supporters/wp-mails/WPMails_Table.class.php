@@ -29,7 +29,7 @@ class WPMails extends \WPS\core\List_Table
     public function __construct($args = array())
     {
         $this->modes = array(
-            'list' => __('List view', 'wpopt'),
+            'list' => __('List view', 'wp-optimizer'),
         );
 
         //$this->settings = $args['settings'];
@@ -37,8 +37,8 @@ class WPMails extends \WPS\core\List_Table
 
         parent::__construct(
             array(
-                'singular' => __('mail', 'wpopt'),
-                'plural'   => __('mails', 'wpopt'),
+                'singular' => __('mail', 'wp-optimizer'),
+                'plural'   => __('mails', 'wp-optimizer'),
                 'ajax'     => false,
                 'screen'   => get_current_screen(),
             )
@@ -53,7 +53,7 @@ class WPMails extends \WPS\core\List_Table
         ?>
         <p class="search-box">
             <label class="screen-reader-text" for="<?php echo esc_attr($input_id); ?>"><?php echo esc_html($text); ?>:</label>
-            <input type="search" id="<?php echo esc_attr($input_id); ?>" name="s" value="<?php echo esc_attr($search_data); ?>" placeholder="<?php esc_attr_e('Search mails...', 'wpopt'); ?>"/>
+            <input type="search" id="<?php echo esc_attr($input_id); ?>" name="s" value="<?php echo esc_attr($search_data); ?>" placeholder="<?php esc_attr_e('Search mails...', 'wp-optimizer'); ?>"/>
             <?php submit_button($text, 'button', false, false, array('id' => 'search-submit')); ?>
         </p>
         <?php
@@ -76,11 +76,11 @@ class WPMails extends \WPS\core\List_Table
         }
 
         $date_options = array(
-            ''          => __('All Time', 'wpopt'),
-            'today'     => __('Today', 'wpopt'),
-            'yesterday' => __('Yesterday', 'wpopt'),
-            'week'      => __('This Week', 'wpopt'),
-            'month'     => __('This Month', 'wpopt'),
+            ''          => __('All Time', 'wp-optimizer'),
+            'today'     => __('Today', 'wp-optimizer'),
+            'yesterday' => __('Yesterday', 'wp-optimizer'),
+            'week'      => __('This Week', 'wp-optimizer'),
+            'month'     => __('This Month', 'wp-optimizer'),
         );
 
         echo '<select name="filter_date" id="hs-filter-date">';
@@ -89,7 +89,7 @@ class WPMails extends \WPS\core\List_Table
         }
         echo '</select>';
 
-        submit_button(__('Filter', 'wpopt'), 'button', 'aal-filter', false, array('id' => 'activity-query-submit'));
+        submit_button(__('Filter', 'wp-optimizer'), 'button', 'aal-filter', false, array('id' => 'activity-query-submit'));
 
         $filters = array(
             'filter_date',
@@ -98,7 +98,7 @@ class WPMails extends \WPS\core\List_Table
 
         foreach ($filters as $filter) {
             if (!empty($_REQUEST[$filter])) {
-                echo '<a href="' . esc_url($this->get_filtered_link()) . '"><span class="dashicons dashicons-dismiss"></span>' . esc_html__('Reset Filters', 'wpopt') . '</a>';
+                echo '<a href="' . esc_url($this->get_filtered_link()) . '"><span class="dashicons dashicons-dismiss"></span>' . esc_html__('Reset Filters', 'wp-optimizer') . '</a>';
                 break;
             }
         }
@@ -119,13 +119,13 @@ class WPMails extends \WPS\core\List_Table
         ?>
         <div class="alignleft actions recordactions">
             <select name="export-format">
-                <option value=""><?php echo esc_attr__('Export File Format', 'wpopt'); ?></option>
+                <option value=""><?php echo esc_attr__('Export File Format', 'wp-optimizer'); ?></option>
                 <?php foreach ($actions as $action_key => $action_title) : ?>
                     <option value="<?php echo esc_attr($action_key); ?>"><?php echo esc_html($action_title); ?></option>
                 <?php endforeach; ?>
             </select>
         </div>
-        <?php echo RequestActions::get_action_button($this->action_hook, 'export', __('Export Data', 'wpopt'), 'wps wps-button wpopt-btn is-info'); ?>
+        <?php echo RequestActions::get_action_button($this->action_hook, 'export', __('Export Data', 'wp-optimizer'), 'wps wps-button wpopt-btn is-info'); ?>
         <?php
     }
 
@@ -149,37 +149,6 @@ class WPMails extends \WPS\core\List_Table
         }
 
         return sanitize_text_field(wp_unslash((string)$search));
-    }
-
-    private function uses_unsafe_like_subquery_pattern(string $search): bool
-    {
-        return '' !== $search && 1 === preg_match('#^[(\s]*SELECT\s+#i', $search);
-    }
-
-    private function filter_items_by_search(array $items, string $search, array $fields): array
-    {
-        if ('' === $search) {
-            return $items;
-        }
-
-        return array_values(array_filter($items, static function ($item) use ($search, $fields) {
-            foreach ($fields as $field) {
-                $value = '';
-
-                if (is_array($item) && isset($item[$field])) {
-                    $value = (string)$item[$field];
-                }
-                elseif (is_object($item) && isset($item->$field)) {
-                    $value = (string)$item->$field;
-                }
-
-                if ('' !== $value && false !== stripos($value, $search)) {
-                    return true;
-                }
-            }
-
-            return false;
-        }));
     }
 
     private function render_filter_link(string $name, $value, string $label): string
@@ -263,7 +232,7 @@ class WPMails extends \WPS\core\List_Table
         $output .= '<div class="wpopt-mail-message-preview">' . esc_html($preview_text) . '</div>';
 
         if ($show_more) {
-            $output .= '<a href="#" class="wpopt-mail-message-more" data-mail-message-target="' . esc_attr($modal_id) . '">' . esc_html__('View more', 'wpopt') . '</a>';
+            $output .= '<a href="#" class="wpopt-mail-message-more" data-mail-message-target="' . esc_attr($modal_id) . '">' . esc_html__('View more', 'wp-optimizer') . '</a>';
             $output .= '<div id="' . esc_attr($modal_id) . '" class="hidden"><div class="wpopt-mail-message-modal-text">' . wpautop(esc_html($message), true) . '</div></div>';
         }
 
@@ -299,7 +268,7 @@ class WPMails extends \WPS\core\List_Table
 
                 $timestamp = strtotime($item->$column_name);
 
-                $return = sprintf('<strong>' . __('%s ago', 'wpopt') . '</strong>', human_time_diff($timestamp, wps_time()));
+                $return = sprintf('<strong>' . __('%s ago', 'wp-optimizer') . '</strong>', human_time_diff($timestamp, wps_time()));
 
                 $return .= '<br/><a href="' . esc_url($this->get_filtered_link('filter_date', (string)$item->$column_name)) . '">' . esc_html(wps_time(get_option('date_format'), 0, false, $timestamp)) . '</a>';
 
@@ -318,22 +287,11 @@ class WPMails extends \WPS\core\List_Table
         parse_str(parse_url($_REQUEST['_wp_http_referer'] ?? '', PHP_URL_QUERY) ?: '', $referrer_request);
         $request = array_merge($referrer_request, $_REQUEST);
 
-        $search_term = $this->get_search_term($request);
-        $use_php_search_filter = $this->uses_unsafe_like_subquery_pattern($search_term);
-
         $query = $this->parse_query($request)->output(ARRAY_A);
 
         $items_per_page = $this->get_items_per_page('edit_wpopt_mails_log_per_page', 50);
 
         $offset = ($this->get_pagenum() - 1) * $items_per_page;
-
-        if ($use_php_search_filter) {
-            // Keep subquery-shaped input out of the shared query builder.
-            $items = $query->action('select')->columns('*')->query();
-            $items = $this->filter_items_by_search($items, $search_term, ['message', 'subject', 'to_email']);
-
-            return array_slice($items, $offset, $use_limit ? $items_per_page : null);
-        }
 
         if ($use_limit) {
             $query->limit($items_per_page);
@@ -377,7 +335,7 @@ class WPMails extends \WPS\core\List_Table
             }
         }
 
-        if ('' !== $search_term && !$this->uses_unsafe_like_subquery_pattern($search_term)) {
+        if ('' !== $search_term) {
             $query->where(
                 [
                     ['message' => $search_term, 'compare' => 'LIKE'],
@@ -399,25 +357,14 @@ class WPMails extends \WPS\core\List_Table
     public function prepare_items()
     {
         $query = $this->parse_query();
-        $search_term = $this->get_search_term($_REQUEST);
-        $use_php_search_filter = $this->uses_unsafe_like_subquery_pattern($search_term);
-
         $items_per_page = $this->get_items_per_page('edit_wpopt_mails_log_per_page', 50);
 
         $this->_column_headers = array($this->get_columns(), $this->get_hidden_columns(), $this->get_sortable_columns());
 
         $offset = ($this->get_pagenum() - 1) * $items_per_page;
 
-        if ($use_php_search_filter) {
-            $items = $query->action('select')->columns('*')->query();
-            $items = $this->filter_items_by_search($items, $search_term, ['message', 'subject', 'to_email']);
-            $total_items = count($items);
-            $this->items = array_slice($items, $offset, $items_per_page);
-        }
-        else {
-            $total_items = $query->action('select')->columns('COUNT(*)')->query(true);
-            $this->items = $query->limit($items_per_page)->offset($offset)->action('select')->columns('*')->recompile()->query();
-        }
+        $total_items = $query->action('select')->columns('COUNT(*)')->query(true);
+        $this->items = $query->limit($items_per_page)->offset($offset)->action('select')->columns('*')->recompile()->query();
 
         $this->set_pagination_args(array(
             'total_items' => $total_items,
@@ -429,12 +376,12 @@ class WPMails extends \WPS\core\List_Table
     public function get_columns()
     {
         return array(
-            'id'          => __('N', 'wpopt'),
-            'to_email'    => __('To', 'wpopt'),
-            'subject'     => __('Subject', 'wpopt'),
-            'message'     => __('Message', 'wpopt'),
-            'attachments' => __('Attachments', 'wpopt'),
-            'sent_date'   => __('Date', 'wpopt'),
+            'id'          => __('N', 'wp-optimizer'),
+            'to_email'    => __('To', 'wp-optimizer'),
+            'subject'     => __('Subject', 'wp-optimizer'),
+            'message'     => __('Message', 'wp-optimizer'),
+            'attachments' => __('Attachments', 'wp-optimizer'),
+            'sent_date'   => __('Date', 'wp-optimizer'),
         );
     }
 
@@ -453,7 +400,7 @@ class WPMails extends \WPS\core\List_Table
 
     public function no_items()
     {
-        _e('No Mails found.', 'wpopt');
+        _e('No Mails found.', 'wp-optimizer');
     }
 }
 

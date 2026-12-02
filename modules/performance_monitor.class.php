@@ -26,13 +26,12 @@ class Mod_Performance_Monitor extends Module
     private const SLOW_QUERY_PER_SIGNATURE_LIMIT = 0;
     private const SLOW_QUERY_DISPLAY_LIMIT = 25;
     private const SLOW_QUERY_SQL_MAX_LENGTH = 1600;
-    private const MAX_REQUEST_HISTORY_ROWS = 10000;
-    private const MAX_SLOW_QUERY_ROWS = 10000;
+    private const DEFAULT_MAX_ENTRIES = 10000;
+    private const RETENTION_WINDOW_SIZE = 128;
     private const CACHE_METRICS_OBJ_ID = 'wpopt_perf_cache_cumulative';
     private const CACHE_METRICS_ITEM = 'cumulative_cache_metrics';
     private const CACHE_METRICS_CONTEXT = 'performance_monitor';
 
-    public array $scopes = array('autoload', 'admin-page', 'settings');
 
     protected string $context = 'wpopt';
 
@@ -44,7 +43,9 @@ class Mod_Performance_Monitor extends Module
 
     private array $monitor_snapshot = array();
 
-    private array $component_catalog = array();
+    private ?array $component_catalog = null;
+
+    private bool $building_component_catalog = false;
 
     private array $component_matchers = array();
 
@@ -56,7 +57,7 @@ class Mod_Performance_Monitor extends Module
 
     private array $component_load_checkpoint = array();
 
-    private array $instrumented_hook_signatures = array();
+    private array $instrumented_hook_callbacks = array();
 
     private array $callable_component_cache = array();
 
@@ -66,9 +67,7 @@ class Mod_Performance_Monitor extends Module
 
     private bool $query_capture_enabled = false;
 
-    private array $captured_query_entries = array();
-
-    private array $captured_query_snapshot = array();
+    private ?int $query_log_limit = null;
 
     private bool $component_profile_supported = false;
 
@@ -107,12 +106,12 @@ class Mod_Performance_Monitor extends Module
 
         if ($message === 'wpopt-performance-history-reset') {
             add_action('admin_notices', function () {
-                $this->add_notices('success', __('Performance history has been reset.', 'wpopt'));
+                $this->add_notices('success', __('Performance history has been reset.', 'wp-optimizer'));
             }, 0);
         }
         elseif ($message === 'wpopt-performance-history-cleaned') {
             add_action('admin_notices', function () {
-                $this->add_notices('success', __('Old performance history has been cleaned.', 'wpopt'));
+                $this->add_notices('success', __('Old performance history has been cleaned.', 'wp-optimizer'));
             }, 0);
         }
 
@@ -135,7 +134,7 @@ class Mod_Performance_Monitor extends Module
             add_filter('log_query_custom_data', array($this, 'filter_query_custom_data'), 10, 5);
         }
 
-        if ($this->query_capture_enabled) {
+        if ($this->query_capture_enabled && !$this->component_profile_supported) {
             add_action('shutdown', array($this, 'snapshot_query_log'), 0, 0);
         }
 
@@ -165,18 +164,13 @@ class Mod_Performance_Monitor extends Module
         }
 
         $this->component_profiler_enabled = true;
-        $this->get_component_catalog();
         $this->mark_component_load_checkpoint();
 
         add_action('plugin_loaded', array($this, 'capture_loaded_plugin_footprint'), PHP_INT_MAX, 1);
         add_action('setup_theme', array($this, 'mark_component_load_checkpoint'), PHP_INT_MAX, 0);
         add_action('after_setup_theme', array($this, 'capture_active_theme_footprint'), 1, 0);
 
-        $this->instrument_pending_hook_callbacks();
-
-        foreach (array('plugin_loaded', 'after_setup_theme', 'init', 'wp_loaded', 'admin_init', 'template_redirect', 'rest_api_init') as $hook_name) {
-            add_action($hook_name, array($this, 'instrument_pending_hook_callbacks'), PHP_INT_MAX, 0);
-        }
+        add_action('all', array($this, 'instrument_pending_hook_callbacks'), PHP_INT_MAX, 1);
     }
 
     public function mark_component_load_checkpoint(): void
@@ -214,126 +208,109 @@ class Mod_Performance_Monitor extends Module
         $this->capture_component_load_footprint($theme_keys);
     }
 
-    public function instrument_pending_hook_callbacks(): void
+    /** Instrument the dispatched hook once, rebuilding only when its callbacks change. */
+    public function instrument_pending_hook_callbacks($hook_name = ''): void
     {
-        global $wp_filter, $wp_current_filter;
+        global $wp_filter;
 
-        if (empty($wp_filter) || !is_array($wp_filter)) {
+        if ($this->building_component_catalog) {
             return;
         }
 
-        $running_hooks = is_array($wp_current_filter ?? null) ? array_filter(array_map('strval', $wp_current_filter)) : array();
+        $hook = $wp_filter[$hook_name] ?? null;
+        if ($hook_name === 'all' || !$hook instanceof \WP_Hook) {
+            return;
+        }
 
-        foreach ($wp_filter as $hook_name => $hook) {
-            if (!is_object($hook) || !property_exists($hook, 'callbacks') || empty($hook->callbacks) || in_array((string)$hook_name, $running_hooks, true)) {
+        $previous = $this->instrumented_hook_callbacks[$hook_name] ?? array();
+        if ($previous === $hook->callbacks || $hook->current_priority() !== false) {
+            return;
+        }
+
+        foreach ($hook->callbacks as $priority => $callbacks) {
+            if (($previous[$priority] ?? null) === $callbacks) {
                 continue;
             }
 
-            foreach ((array)$hook->callbacks as $priority => $callbacks) {
-                if (empty($callbacks) || !is_array($callbacks)) {
+            $rewritten = array();
+            foreach ($callbacks as $id => $callback) {
+                if (strpos((string)$id, '__wpopt_prof_') === 0) {
+                    continue;
+                }
+                if (!empty($callback['wpopt_profiled']) || !isset($callback['function'])) {
+                    $rewritten[$id] = $callback;
                     continue;
                 }
 
-                $original_callbacks = array();
-
-                foreach ($callbacks as $callback_id => $callback) {
-                    if ($this->is_profiler_wrapper_id((string)$callback_id)) {
-                        continue;
-                    }
-
-                    $original_callbacks[$callback_id] = $callback;
-                }
-
-                if (empty($original_callbacks)) {
+                $callable = $callback['function'];
+                // Query attribution needs the component that issued the SQL.
+                $profile = $callable === array($this, 'filter_query_custom_data') ? null : $this->get_callable_profile($callable);
+                if ($profile === null) {
+                    $rewritten[$id] = $callback;
                     continue;
                 }
 
-                $signature_key = (string)$hook_name . '|' . (string)$priority;
-                $signature = $this->build_hook_callbacks_signature($original_callbacks);
-
-                if (($this->instrumented_hook_signatures[$signature_key] ?? '') === $signature) {
-                    continue;
-                }
-
-                $rewritten_callbacks = array();
-                $changed = count($original_callbacks) !== count($callbacks);
-
-                foreach ($original_callbacks as $callback_id => $callback) {
-                    if (!is_array($callback) || !isset($callback['function'])) {
-                        $rewritten_callbacks[$callback_id] = $callback;
-                        continue;
-                    }
-
-                    $component = $this->resolve_component_from_callable($callback['function']);
-
-                    if (empty($component)) {
-                        $rewritten_callbacks[$callback_id] = $callback;
-                        continue;
-                    }
-
-                    $accepted_args = max(1, absint($callback['accepted_args'] ?? 1));
-                    $before_id = $this->build_profiler_wrapper_id('before', (string)$hook_name, (string)$priority, (string)$callback_id);
-                    $after_id = $this->build_profiler_wrapper_id('after', (string)$hook_name, (string)$priority, (string)$callback_id);
-
-                    $rewritten_callbacks[$before_id] = array(
-                        'function'      => function (...$args) use ($before_id, $component, $hook_name) {
-                            $this->start_component_callback_profile($before_id, (string)$hook_name, $component);
-
-                            return $args[0] ?? null;
+                $component = $profile['component'];
+                $profile_id = '__wpopt_prof_' . md5($hook_name . '|' . $priority . '|' . $id);
+                if (!$profile['reference']) {
+                    $rewritten[$id] = array(
+                        "function" => function (...$args) use ($callable, $profile_id, $component) {
+                            $this->start_component_callback_profile($profile_id, $component);
+                            try {
+                                return $callable(...$args);
+                            } finally {
+                                $this->stop_component_callback_profile($profile_id, $component);
+                            }
                         },
-                        'accepted_args' => $accepted_args,
+                        'accepted_args' => $callback['accepted_args'],
+                        'wpopt_profiled' => true,
                     );
-
-                    $rewritten_callbacks[$callback_id] = $callback;
-
-                    $rewritten_callbacks[$after_id] = array(
-                        'function'      => function (...$args) use ($before_id, $component, $hook_name) {
-                            $this->stop_component_callback_profile($before_id, (string)$hook_name, $component);
-
-                            return $args[0] ?? null;
-                        },
-                        'accepted_args' => $accepted_args,
-                    );
-
-                    $changed = true;
+                    continue;
                 }
 
-                if ($changed) {
-                    $hook->callbacks[$priority] = $rewritten_callbacks;
-                }
+                // Let WordPress pass references directly to callbacks that require them.
+                $rewritten[$profile_id . '_before'] = array(
+                    'function' => function ($value = null) use ($profile_id, $component) {
+                        $this->start_component_callback_profile($profile_id, $component);
+                        return $value;
+                    },
+                    'accepted_args' => 1,
+                );
+                $rewritten[$id] = $callback;
+                $rewritten[$profile_id . '_after'] = array(
+                    'function' => function ($value = null) use ($profile_id, $component) {
+                        $this->stop_component_callback_profile($profile_id, $component);
+                        return $value;
+                    },
+                    'accepted_args' => 1,
+                );
+            }
 
-                $this->instrumented_hook_signatures[$signature_key] = $signature;
+            if (!$rewritten) {
+                $hook->remove_all_filters($priority);
+            }
+            elseif ($rewritten !== $callbacks) {
+                $hook->callbacks[$priority] = $rewritten;
             }
         }
+        $this->instrumented_hook_callbacks[$hook_name] = $hook->callbacks;
     }
 
     public function filter_query_custom_data($query_data, $query, $query_time, $query_callstack, $query_start): array
     {
         $query_data = is_array($query_data) ? $query_data : array();
-        $query = (string)$query;
-        $query_time = (float)$query_time;
-        $query_callstack_raw = $query_callstack;
-        $query_callstack = is_array($query_callstack) ? $query_callstack : array();
-        $query_start = (float)$query_start;
-
-        if (!$this->component_profiler_enabled) {
+        if (!$this->component_profiler_enabled || $this->building_component_catalog) {
             return $query_data;
         }
 
-        $component = $this->resolve_component_for_query($query, $query_callstack);
-
-        if (empty($component)) {
-            $this->capture_query_entry($query, $query_time, (string)$query_callstack_raw, $query_start, $query_data);
-            return $query_data;
+        $component = $this->resolve_component_for_query((string)$query, $query_callstack);
+        if ($component !== null) {
+            $query_data['wpopt_component_key'] = $component['key'];
+            $query_data['wpopt_component_type'] = $component['type'];
+            $query_data['wpopt_component_label'] = $component['label'];
+            $query_data['wpopt_component_version'] = $component['version'];
+            $query_data['wpopt_hook'] = current_filter() ?: '';
         }
-
-        $query_data['wpopt_component_key'] = $component['key'];
-        $query_data['wpopt_component_type'] = $component['type'];
-        $query_data['wpopt_component_label'] = $component['label'];
-        $query_data['wpopt_component_version'] = $component['version'];
-        $query_data['wpopt_hook'] = current_filter() ?: '';
-
-        $this->capture_query_entry($query, $query_time, (string)$query_callstack_raw, $query_start, $query_data);
 
         return $query_data;
     }
@@ -360,8 +337,7 @@ class Mod_Performance_Monitor extends Module
                 case 'reset_history':
                     $this->clear_performance_history();
 
-                    Rewriter::getInstance(admin_url('admin.php'))->add_query_args(array(
-                        'page'    => 'wpopt-' . $this->slug,
+                    Rewriter::getInstance(wps_module_panel_url($this->slug))->add_query_args(array(
                         'message' => 'wpopt-performance-history-reset',
                     ))->redirect();
                     break;
@@ -393,6 +369,7 @@ class Mod_Performance_Monitor extends Module
             }
 
             $success = (false !== $wpdb->query('TRUNCATE TABLE ' . $table)) && $success;
+            delete_transient('wpopt_perf_row_headroom_' . md5($table));
         }
 
         $this->reset_cumulative_cache_metrics();
@@ -571,26 +548,27 @@ class Mod_Performance_Monitor extends Module
         global $wpdb;
 
         $request_log_id = 0;
+        $max_entries = $this->get_max_entries();
 
         if (!empty($persistence_plan['request_row']) && !empty($persistence_plan['request_formats'])) {
-            $wpdb->insert(
+            $inserted = $wpdb->insert(
                 WPOPT_TABLE_REQUEST_PERFORMANCE,
                 $persistence_plan['request_row'],
                 $persistence_plan['request_formats']
             );
 
-            $request_log_id = (int)$wpdb->insert_id;
+            $request_log_id = $inserted === false ? 0 : (int)$wpdb->insert_id;
 
-            if ($request_log_id > self::MAX_REQUEST_HISTORY_ROWS) {
-                $this->prune_table_to_row_limit(WPOPT_TABLE_REQUEST_PERFORMANCE, self::MAX_REQUEST_HISTORY_ROWS);
+            if ($request_log_id > 0) {
+                $this->maybe_prune_table_after_write(WPOPT_TABLE_REQUEST_PERFORMANCE, $max_entries, $request_log_id);
             }
         }
 
         if (!empty($persistence_plan['slow_queries'])) {
             $slow_query_insert_id = $this->store_slow_query_samples($request_log_id, $persistence_plan['slow_queries'], $persistence_plan['request_data']);
 
-            if ($slow_query_insert_id > self::MAX_SLOW_QUERY_ROWS) {
-                $this->prune_table_to_row_limit(WPOPT_TABLE_SLOW_QUERIES, self::MAX_SLOW_QUERY_ROWS);
+            if ($slow_query_insert_id > 0) {
+                $this->maybe_prune_table_after_write(WPOPT_TABLE_SLOW_QUERIES, $max_entries, $slow_query_insert_id, count($persistence_plan['slow_queries']) === 1);
             }
         }
 
@@ -605,32 +583,33 @@ class Mod_Performance_Monitor extends Module
     {
         return $this->group_setting_fields(
             $this->group_setting_fields(
-                $this->setting_field(__('Collected data', 'wpopt'), false, 'separator'),
-                $this->setting_field(__('Collect request history and show Overview', 'wpopt'), 'monitor.sections.overview', 'checkbox', array('default_value' => true)),
-                $this->setting_field(__('Collect cache hit / miss metrics', 'wpopt'), 'monitor.sections.cache', 'checkbox', array('default_value' => true)),
-                $this->setting_field(__('Collect plugins & themes profiling', 'wpopt'), 'monitor.sections.components', 'checkbox', array('default_value' => true))
+                $this->setting_field(__('Collected data', 'wp-optimizer'), false, 'separator'),
+                $this->setting_field(__('Collect request history and show Overview', 'wp-optimizer'), 'monitor.sections.overview', 'checkbox', array('default_value' => true)),
+                $this->setting_field(__('Collect cache hit / miss metrics', 'wp-optimizer'), 'monitor.sections.cache', 'checkbox', array('default_value' => true)),
+                $this->setting_field(__('Collect plugins & themes profiling', 'wp-optimizer'), 'monitor.sections.components', 'checkbox', array('default_value' => true))
             ),
             $this->group_setting_fields(
-                $this->setting_field(__('Shared request capture', 'wpopt'), false, 'separator'),
+                $this->setting_field(__('Shared request capture', 'wp-optimizer'), false, 'separator'),
+                $this->setting_field(__('Maximum stored entries per table', 'wp-optimizer'), 'monitor.max_entries', 'numeric', array('default_value' => self::DEFAULT_MAX_ENTRIES, 'props' => array('min' => 1, 'step' => 1))),
                 $this->sample_rate_setting_field(),
-                $this->setting_field(__('Slow request threshold (ms)', 'wpopt'), 'monitor.slow_request_ms', 'numeric', array('default_value' => 1500)),
-                $this->setting_field(__('Fast request persistence rate (%)', 'wpopt'), 'monitor.fast_request_sample_rate', 'numeric', array('default_value' => 10)),
-                $this->setting_field(__('Stored request URI max length', 'wpopt'), 'monitor.request_uri_max_length', 'numeric', array('default_value' => 1024))
+                $this->setting_field(__('Slow request threshold (ms)', 'wp-optimizer'), 'monitor.slow_request_ms', 'numeric', array('default_value' => 1500)),
+                $this->setting_field(__('Fast request persistence rate (%)', 'wp-optimizer'), 'monitor.fast_request_sample_rate', 'numeric', array('default_value' => 10)),
+                $this->setting_field(__('Stored request URI max length', 'wp-optimizer'), 'monitor.request_uri_max_length', 'numeric', array('default_value' => 1024))
             ),
             $this->group_setting_fields(
-                $this->setting_field(__('Tracked request types', 'wpopt'), false, 'separator'),
-                $this->setting_field(__('Capture REST API requests', 'wpopt'), 'monitor.capture_rest', 'checkbox', array('default_value' => true)),
-                $this->setting_field(__('Capture admin-ajax requests', 'wpopt'), 'monitor.capture_ajax', 'checkbox', array('default_value' => false)),
-                $this->setting_field(__('Capture wp-admin requests', 'wpopt'), 'monitor.capture_admin', 'checkbox', array('default_value' => true)),
-                $this->setting_field(__('Capture wp-login requests', 'wpopt'), 'monitor.capture_login', 'checkbox', array('default_value' => false)),
-                $this->setting_field(__('Capture XML-RPC requests', 'wpopt'), 'monitor.capture_xmlrpc', 'checkbox', array('default_value' => false))
+                $this->setting_field(__('Tracked request types', 'wp-optimizer'), false, 'separator'),
+                $this->setting_field(__('Capture REST API requests', 'wp-optimizer'), 'monitor.capture_rest', 'checkbox', array('default_value' => true)),
+                $this->setting_field(__('Capture admin-ajax requests', 'wp-optimizer'), 'monitor.capture_ajax', 'checkbox', array('default_value' => false)),
+                $this->setting_field(__('Capture wp-admin requests', 'wp-optimizer'), 'monitor.capture_admin', 'checkbox', array('default_value' => true)),
+                $this->setting_field(__('Capture wp-login requests', 'wp-optimizer'), 'monitor.capture_login', 'checkbox', array('default_value' => false)),
+                $this->setting_field(__('Capture XML-RPC requests', 'wp-optimizer'), 'monitor.capture_xmlrpc', 'checkbox', array('default_value' => false))
             ),
             $this->group_setting_fields(
-                $this->setting_field(__('Slow SQL', 'wpopt'), false, 'separator'),
-                $this->setting_field(__('Collect and show Slow SQL queries', 'wpopt'), 'monitor.sections.slow_queries', 'checkbox', array('default_value' => true)),
-                $this->setting_field(__('Duplicate request context in each SQL sample', 'wpopt'), 'monitor.slow_query_store_request_context', 'checkbox', array('default_value' => false, 'parent' => 'monitor.sections.slow_queries')),
-                $this->setting_field(__('Store SQL caller backtrace', 'wpopt'), 'monitor.slow_query_store_callers', 'checkbox', array('default_value' => false, 'parent' => 'monitor.sections.slow_queries')),
-                $this->setting_field(__('Stored SQL caller backtrace max length', 'wpopt'), 'monitor.slow_query_caller_max_length', 'numeric', array('default_value' => 600, 'parent' => 'monitor.slow_query_store_callers'))
+                $this->setting_field(__('Slow SQL', 'wp-optimizer'), false, 'separator'),
+                $this->setting_field(__('Collect and show Slow SQL queries', 'wp-optimizer'), 'monitor.sections.slow_queries', 'checkbox', array('default_value' => true)),
+                $this->setting_field(__('Duplicate request context in each SQL sample', 'wp-optimizer'), 'monitor.slow_query_store_request_context', 'checkbox', array('default_value' => false, 'parent' => 'monitor.sections.slow_queries')),
+                $this->setting_field(__('Store SQL caller backtrace', 'wp-optimizer'), 'monitor.slow_query_store_callers', 'checkbox', array('default_value' => false, 'parent' => 'monitor.sections.slow_queries')),
+                $this->setting_field(__('Stored SQL caller backtrace max length', 'wp-optimizer'), 'monitor.slow_query_caller_max_length', 'numeric', array('default_value' => 600, 'parent' => 'monitor.slow_query_store_callers'))
             )
         );
     }
@@ -638,51 +617,38 @@ class Mod_Performance_Monitor extends Module
     private function sample_rate_setting_field(): array
     {
         $value = min(100, max(1, absint($this->option('monitor.sample_rate', 100))));
-        $fill_percent = round((($value - 1) / 99) * 100, 4);
 
-        return array(
-            'type'    => 'range',
-            'name'    => __('Request capture sample rate (%)', 'wpopt'),
-            'id'      => 'monitor.sample_rate',
+        return $this->setting_field(__('Request capture sample rate (%)', 'wp-optimizer'), 'monitor.sample_rate', 'range', array(
             'value'   => $value,
-            'classes' => 'wpopt-sample-rate-range',
-            'before'  => sprintf(
-                '<span id="wpopt-monitor-sample-rate-value" style="display:inline-block;min-width:48px;margin-right:12px;font-weight:600;color:#1d2327;">%d%%</span>',
-                $value
-            ),
             'props'   => array(
-                'min'           => '1',
-                'max'           => '100',
-                'step'          => '1',
-                'aria-valuemin' => '1',
-                'aria-valuemax' => '100',
-                'aria-valuenow' => (string)$value,
-                'data-wps-hide-range-value' => '1',
-                'style'         => sprintf('--wpopt-range-fill:%s%%;width:calc(100%% - 72px);max-width:620px;min-width:180px;vertical-align:middle;', $fill_percent),
-                'oninput'       => "var v=parseInt(this.value,10)||1;var f=((v-1)/99)*100;document.getElementById('wpopt-monitor-sample-rate-value').textContent=v+'%';this.setAttribute('aria-valuenow',v);this.style.setProperty('--wpopt-range-fill',f+'%');",
+                'min'  => '1',
+                'max'  => '100',
+                'step' => '1',
+                'data-wps-range-value-suffix' => '%',
             ),
-        );
+        ));
     }
 
     protected function infos(): array
     {
         return array(
-            'monitor.sections.overview' => __('When disabled, Performance Monitor stops collecting request history and the Overview tab has no data source.', 'wpopt'),
-            'monitor.sections.cache' => __('When disabled, Performance Monitor stops collecting cache hit / miss metrics and the related tab is not populated.', 'wpopt'),
-            'monitor.sections.components' => __('When disabled, callback and component profiling stop in background and the related tab is not populated.', 'wpopt'),
-            'monitor.sections.slow_queries' => __('When disabled, slow SQL capture is fully turned off: no SQL samples are captured, stored or shown.', 'wpopt'),
-            'monitor.slow_query_store_request_context' => __('Keep this disabled for lower write overhead. Enable it only if you want request context duplicated inside every saved SQL sample.', 'wpopt'),
-            'monitor.slow_query_store_callers' => __('Keep this disabled for lower overhead. Enable it only if you need the SQL caller backtrace for debugging.', 'wpopt'),
-            'monitor.slow_query_caller_max_length' => __('Maximum stored caller backtrace length when SQL caller capture is enabled.', 'wpopt'),
-            'monitor.sample_rate'     => __('Shared setting. Sampling is applied before any enabled feature stores request data. 100 means every eligible request is captured.', 'wpopt'),
-            'monitor.slow_request_ms' => __('Shared setting. Requests at or above this threshold are treated as slow. This affects request history and Slow SQL retention.', 'wpopt'),
-            'monitor.fast_request_sample_rate' => __('Shared setting. Percent of non-slow requests persisted by enabled request-based collectors. Use 0 to skip fast requests entirely.', 'wpopt'),
-            'monitor.request_uri_max_length' => __('Shared storage limit for saved request URIs. Applies to request history and to inline Slow SQL request context when that option is enabled.', 'wpopt'),
-            'monitor.capture_rest'    => __('Shared capture scope. If disabled, no Performance Monitor feature collects WordPress REST API requests.', 'wpopt'),
-            'monitor.capture_ajax'    => __('Shared capture scope. If disabled, no Performance Monitor feature collects admin-ajax requests.', 'wpopt'),
-            'monitor.capture_admin'   => __('Shared capture scope. If disabled, no Performance Monitor feature collects wp-admin page requests.', 'wpopt'),
-            'monitor.capture_login'   => __('Shared capture scope. If disabled, no Performance Monitor feature collects wp-login.php requests.', 'wpopt'),
-            'monitor.capture_xmlrpc'  => __('Shared capture scope. If disabled, no Performance Monitor feature collects XML-RPC requests.', 'wpopt'),
+            'monitor.sections.overview' => __('When disabled, Performance Monitor stops collecting request history and the Overview tab has no data source.', 'wp-optimizer'),
+            'monitor.sections.cache' => __('When disabled, Performance Monitor stops collecting cache hit / miss metrics and the related tab is not populated.', 'wp-optimizer'),
+            'monitor.sections.components' => __('When disabled, callback and component profiling stop in background and the related tab is not populated.', 'wp-optimizer'),
+            'monitor.sections.slow_queries' => __('When disabled, slow SQL capture is fully turned off: no SQL samples are captured, stored or shown.', 'wp-optimizer'),
+            'monitor.slow_query_store_request_context' => __('Keep this disabled for lower write overhead. Enable it only if you want request context duplicated inside every saved SQL sample.', 'wp-optimizer'),
+            'monitor.slow_query_store_callers' => __('Keep this disabled for lower overhead. Enable it only if you need the SQL caller backtrace for debugging.', 'wp-optimizer'),
+            'monitor.slow_query_caller_max_length' => __('Maximum stored caller backtrace length when SQL caller capture is enabled.', 'wp-optimizer'),
+            'monitor.sample_rate'     => __('Shared setting. Sampling is applied before any enabled feature stores request data. 100 means every eligible request is captured.', 'wp-optimizer'),
+            'monitor.max_entries' => __('Maximum records kept in each request-history and Slow SQL table. The oldest entries are removed first. The 24-hour retention window still applies.', 'wp-optimizer'),
+            'monitor.slow_request_ms' => __('Shared setting. Requests at or above this threshold are treated as slow. This affects request history and Slow SQL retention.', 'wp-optimizer'),
+            'monitor.fast_request_sample_rate' => __('Shared setting. Percent of non-slow requests persisted by enabled request-based collectors. Use 0 to skip fast requests entirely.', 'wp-optimizer'),
+            'monitor.request_uri_max_length' => __('Shared storage limit for saved request URIs. Applies to request history and to inline Slow SQL request context when that option is enabled.', 'wp-optimizer'),
+            'monitor.capture_rest'    => __('Shared capture scope. If disabled, no Performance Monitor feature collects WordPress REST API requests.', 'wp-optimizer'),
+            'monitor.capture_ajax'    => __('Shared capture scope. If disabled, no Performance Monitor feature collects admin-ajax requests.', 'wp-optimizer'),
+            'monitor.capture_admin'   => __('Shared capture scope. If disabled, no Performance Monitor feature collects wp-admin page requests.', 'wp-optimizer'),
+            'monitor.capture_login'   => __('Shared capture scope. If disabled, no Performance Monitor feature collects wp-login.php requests.', 'wp-optimizer'),
+            'monitor.capture_xmlrpc'  => __('Shared capture scope. If disabled, no Performance Monitor feature collects XML-RPC requests.', 'wp-optimizer'),
         );
     }
 
@@ -692,6 +658,7 @@ class Mod_Performance_Monitor extends Module
         $monitor = is_array($valid['monitor'] ?? null) ? $valid['monitor'] : array();
         $sections = is_array($monitor['sections'] ?? null) ? $monitor['sections'] : array();
 
+        $valid['monitor']['max_entries'] = max(1, (int)($valid['monitor']['max_entries'] ?? self::DEFAULT_MAX_ENTRIES));
         $valid['monitor']['slow_request_ms'] = max(1, absint($valid['monitor']['slow_request_ms'] ?? 1500));
         $valid['monitor']['sample_rate'] = min(100, max(1, absint($valid['monitor']['sample_rate'] ?? 100)));
         $valid['monitor']['fast_request_sample_rate'] = min(100, max(0, absint($valid['monitor']['fast_request_sample_rate'] ?? 10)));
@@ -873,7 +840,7 @@ class Mod_Performance_Monitor extends Module
         if ($this->is_overview_panel_enabled()) {
             $panels[] = array(
                 'id'          => 'performance-overview',
-                'panel-title' => __('Overview', 'wpopt'),
+                'panel-title' => __('Overview', 'wp-optimizer'),
                 'callback'    => array($this, 'render_monitor_overview_panel'),
             );
         }
@@ -881,7 +848,7 @@ class Mod_Performance_Monitor extends Module
         if ($this->is_slow_queries_panel_enabled()) {
             $panels[] = array(
                 'id'          => 'performance-slow-sql',
-                'panel-title' => __('Slow SQL queries', 'wpopt'),
+                'panel-title' => __('Slow SQL queries', 'wp-optimizer'),
                 'callback'    => array($this, 'render_monitor_slow_queries_panel'),
             );
         }
@@ -889,7 +856,7 @@ class Mod_Performance_Monitor extends Module
         if ($this->is_cache_panel_enabled()) {
             $panels[] = array(
                 'id'          => 'performance-cache-ratio',
-                'panel-title' => __('Cache hit / miss', 'wpopt'),
+                'panel-title' => __('Cache hit / miss', 'wp-optimizer'),
                 'callback'    => array($this, 'render_monitor_cache_panel'),
             );
         }
@@ -897,7 +864,7 @@ class Mod_Performance_Monitor extends Module
         if ($this->is_components_panel_enabled()) {
             $panels[] = array(
                 'id'          => 'performance-components',
-                'panel-title' => __('Plugins & themes', 'wpopt'),
+                'panel-title' => __('Plugins & themes', 'wp-optimizer'),
                 'callback'    => array($this, 'render_monitor_components_panel'),
             );
         }
@@ -905,7 +872,7 @@ class Mod_Performance_Monitor extends Module
         if ($this->is_maintenance_panel_enabled()) {
             $panels[] = array(
                 'id'          => 'performance-maintenance',
-                'panel-title' => __('Maintenance', 'wpopt'),
+                'panel-title' => __('Maintenance', 'wp-optimizer'),
                 'callback'    => array($this, 'render_monitor_maintenance_panel'),
             );
         }
@@ -918,9 +885,9 @@ class Mod_Performance_Monitor extends Module
                     ?>
                     <div class="wpopt-perf-shell">
                         <block class="wps wpopt-perf-table">
-                            <h3><?php _e('No sections enabled', 'wpopt'); ?></h3>
-                            <?php echo $this->render_empty_state(__('Enable at least one Performance Monitor section from settings to show data here.', 'wpopt')); ?>
-                            <p><a class="wps wps-button wpopt-btn is-info" href="<?php echo esc_url(wps_module_setting_url('wpopt', $this->slug)); ?>"><?php _e('Open settings', 'wpopt'); ?></a></p>
+                            <h3><?php _e('No sections enabled', 'wp-optimizer'); ?></h3>
+                            <?php echo $this->render_empty_state(__('Enable at least one Performance Monitor section from settings to show data here.', 'wp-optimizer')); ?>
+                            <p><a class="wps wps-button wpopt-btn is-info" href="<?php echo esc_url(wps_module_setting_url('wpopt', $this->slug)); ?>"><?php _e('Open settings', 'wp-optimizer'); ?></a></p>
                         </block>
                     </div>
                     <?php
@@ -938,8 +905,8 @@ class Mod_Performance_Monitor extends Module
     {
         return sprintf(
             '<div class="wpopt-perf-notice"><strong>%s</strong><span>%s</span></div>',
-            esc_html__('Monitoring overhead', 'wpopt'),
-            esc_html__('Performance Monitor collects timing, memory, query and component data while requests are running. This adds a small but real overhead, so the site can be slightly slower while monitoring is enabled and WP Optimizer itself may appear slower in these results because it is doing the measurement work.', 'wpopt')
+            esc_html__('Monitoring overhead', 'wp-optimizer'),
+            esc_html__('Performance Monitor collects timing, memory, query and component data while requests are running. This adds a small but real overhead, so the site can be slightly slower while monitoring is enabled and WP Optimizer itself may appear slower in these results because it is doing the measurement work.', 'wp-optimizer')
         );
     }
 
@@ -959,43 +926,43 @@ class Mod_Performance_Monitor extends Module
         ?>
         <div class="wpopt-perf-shell">
             <div class="wpopt-perf-kpis">
-                <div class="wpopt-perf-kpi"><span><?php _e('Requests', 'wpopt'); ?></span><strong><?php echo number_format_i18n((int)$summary['total_requests']); ?></strong></div>
-                <div class="wpopt-perf-kpi"><span><?php _e('Average time', 'wpopt'); ?></span><strong><?php echo esc_html($this->format_ms($summary['avg_ms'])); ?></strong></div>
-                <div class="wpopt-perf-kpi"><span><?php _e('Peak time', 'wpopt'); ?></span><strong><?php echo esc_html($this->format_ms($summary['max_ms'])); ?></strong></div>
-                <div class="wpopt-perf-kpi"><span><?php _e('Slow requests', 'wpopt'); ?></span><strong><?php echo number_format_i18n((int)$summary['slow_hits']); ?></strong></div>
-                <div class="wpopt-perf-kpi"><span><?php _e('Average memory peak', 'wpopt'); ?></span><strong><?php echo esc_html(size_format((int)round($summary['avg_memory_peak']))); ?></strong></div>
-                <div class="wpopt-perf-kpi"><span><?php _e('Average queries', 'wpopt'); ?></span><strong><?php echo esc_html(number_format_i18n((float)$summary['avg_queries'], 1)); ?></strong></div>
+                <div class="wpopt-perf-kpi"><span><?php _e('Requests', 'wp-optimizer'); ?></span><strong><?php echo number_format_i18n((int)$summary['total_requests']); ?></strong></div>
+                <div class="wpopt-perf-kpi"><span><?php _e('Average time', 'wp-optimizer'); ?></span><strong><?php echo esc_html($this->format_ms($summary['avg_ms'])); ?></strong></div>
+                <div class="wpopt-perf-kpi"><span><?php _e('Peak time', 'wp-optimizer'); ?></span><strong><?php echo esc_html($this->format_ms($summary['max_ms'])); ?></strong></div>
+                <div class="wpopt-perf-kpi"><span><?php _e('Slow requests', 'wp-optimizer'); ?></span><strong><?php echo number_format_i18n((int)$summary['slow_hits']); ?></strong></div>
+                <div class="wpopt-perf-kpi"><span><?php _e('Average memory peak', 'wp-optimizer'); ?></span><strong><?php echo esc_html(size_format((int)round($summary['avg_memory_peak']))); ?></strong></div>
+                <div class="wpopt-perf-kpi"><span><?php _e('Average queries', 'wp-optimizer'); ?></span><strong><?php echo esc_html(number_format_i18n((float)$summary['avg_queries'], 1)); ?></strong></div>
             </div>
 
             <div class="wpopt-perf-grid">
                 <div class="wpopt-perf-chart">
-                    <h3><?php _e('Average response time trend', 'wpopt'); ?></h3>
-                    <?php echo !empty($series['series']) ? $this->render_line_chart($series['labels'], $series['series']) : $this->render_empty_state(__('No data collected yet for this time window.', 'wpopt')); ?>
+                    <h3><?php _e('Average response time trend', 'wp-optimizer'); ?></h3>
+                    <?php echo !empty($series['series']) ? $this->render_line_chart($series['labels'], $series['series']) : $this->render_empty_state(__('No data collected yet for this time window.', 'wp-optimizer')); ?>
                 </div>
                 <div class="wpopt-perf-chart">
-                    <h3><?php _e('By request type', 'wpopt'); ?></h3>
-                    <?php echo !empty($types) ? $this->render_bar_chart($types) : $this->render_empty_state(__('Visit the site or call an API endpoint to start populating the chart.', 'wpopt')); ?>
+                    <h3><?php _e('By request type', 'wp-optimizer'); ?></h3>
+                    <?php echo !empty($types) ? $this->render_bar_chart($types) : $this->render_empty_state(__('Visit the site or call an API endpoint to start populating the chart.', 'wp-optimizer')); ?>
                 </div>
             </div>
 
             <block class="wps wpopt-perf-table">
-                <h3><?php _e('Type snapshots', 'wpopt'); ?></h3>
+                <h3><?php _e('Type snapshots', 'wp-optimizer'); ?></h3>
                 <?php echo $this->render_type_cards($snapshot_types, $type_series['labels'], $type_series['series']); ?>
             </block>
 
             <block class="wps wpopt-perf-table">
-                <h3><?php _e('Top request groups', 'wpopt'); ?></h3>
+                <h3><?php _e('Top request groups', 'wp-optimizer'); ?></h3>
                 <?php if (empty($labels)): ?>
-                    <?php echo $this->render_empty_state(__('No grouped request history available yet.', 'wpopt')); ?>
+                    <?php echo $this->render_empty_state(__('No grouped request history available yet.', 'wp-optimizer')); ?>
                 <?php else: ?>
                     <?php echo $this->render_request_groups_table($labels); ?>
                 <?php endif; ?>
             </block>
 
             <block class="wps wpopt-perf-table">
-                <h3><?php _e('Latest requests', 'wpopt'); ?></h3>
+                <h3><?php _e('Latest requests', 'wp-optimizer'); ?></h3>
                 <?php if (empty($recent)): ?>
-                    <?php echo $this->render_empty_state(__('No requests stored in the selected window.', 'wpopt')); ?>
+                    <?php echo $this->render_empty_state(__('No requests stored in the selected window.', 'wp-optimizer')); ?>
                 <?php else: ?>
                     <?php echo $this->render_recent_requests_table($recent); ?>
                 <?php endif; ?>
@@ -1022,14 +989,14 @@ class Mod_Performance_Monitor extends Module
         return List_Table::generateHTML_table(array(
             'class' => 'wps wpopt-perf-groups-table',
             'columns' => array(
-                'type' => __('Type', 'wpopt'),
-                'group' => __('Group', 'wpopt'),
-                'hits' => __('Hits', 'wpopt'),
-                'average' => __('Average', 'wpopt'),
-                'peak' => __('Peak', 'wpopt'),
+                'type' => __('Type', 'wp-optimizer'),
+                'group' => __('Group', 'wp-optimizer'),
+                'hits' => __('Hits', 'wp-optimizer'),
+                'average' => __('Average', 'wp-optimizer'),
+                'peak' => __('Peak', 'wp-optimizer'),
             ),
             'rows' => $rows,
-            'empty' => __('No grouped request history available yet.', 'wpopt'),
+            'empty' => __('No grouped request history available yet.', 'wp-optimizer'),
         ));
     }
 
@@ -1053,17 +1020,17 @@ class Mod_Performance_Monitor extends Module
         return List_Table::generateHTML_table(array(
             'class' => 'wps wpopt-perf-recent-table',
             'columns' => array(
-                'time' => __('Time', 'wpopt'),
-                'type' => __('Type', 'wpopt'),
-                'group' => __('Group', 'wpopt'),
-                'method' => __('Method', 'wpopt'),
-                'status' => __('Status', 'wpopt'),
-                'duration' => __('Duration', 'wpopt'),
-                'memory' => __('Memory', 'wpopt'),
-                'queries' => __('Queries', 'wpopt'),
+                'time' => __('Time', 'wp-optimizer'),
+                'type' => __('Type', 'wp-optimizer'),
+                'group' => __('Group', 'wp-optimizer'),
+                'method' => __('Method', 'wp-optimizer'),
+                'status' => __('Status', 'wp-optimizer'),
+                'duration' => __('Duration', 'wp-optimizer'),
+                'memory' => __('Memory', 'wp-optimizer'),
+                'queries' => __('Queries', 'wp-optimizer'),
             ),
             'rows' => $rows,
-            'empty' => __('No requests stored in the selected window.', 'wpopt'),
+            'empty' => __('No requests stored in the selected window.', 'wp-optimizer'),
         ));
     }
 
@@ -1078,12 +1045,12 @@ class Mod_Performance_Monitor extends Module
         ?>
         <div class="wpopt-perf-shell">
             <div class="wpopt-perf-toolbar">
-                <p class="wpopt-muted"><?php echo esc_html(sprintf(__('Slow SQL samples captured in %s. Showing up to the %d slowest captured queries in the selected window.', 'wpopt'), strtolower($window['label']), $display_limit)); ?></p>
+                <p class="wpopt-muted"><?php echo esc_html(sprintf(__('Slow SQL samples captured in %s. Showing up to the %d slowest captured queries in the selected window.', 'wp-optimizer'), strtolower($window['label']), $display_limit)); ?></p>
             </div>
 
             <block class="wps wpopt-perf-table">
-                <h3><?php _e('Slow SQL queries', 'wpopt'); ?></h3>
-                <?php echo !empty($slow_queries) ? $this->render_slow_query_explorer($slow_queries) : $this->render_empty_state(__('No slow SQL queries captured yet in the selected window.', 'wpopt')); ?>
+                <h3><?php _e('Slow SQL queries', 'wp-optimizer'); ?></h3>
+                <?php echo !empty($slow_queries) ? $this->render_slow_query_explorer($slow_queries) : $this->render_empty_state(__('No slow SQL queries captured yet in the selected window.', 'wp-optimizer')); ?>
             </block>
         </div>
         <?php
@@ -1101,22 +1068,22 @@ class Mod_Performance_Monitor extends Module
         ?>
         <div class="wpopt-perf-shell">
             <div class="wpopt-perf-toolbar">
-                <p class="wpopt-muted"><?php _e('Cumulative cache counters collected since the last reset. Metrics are merged from Database cache and WP_Query cache without storing extra per-request cache rows.', 'wpopt'); ?></p>
+                <p class="wpopt-muted"><?php _e('Cumulative cache counters collected since the last reset. Metrics are merged from Database cache and WP_Query cache without storing extra per-request cache rows.', 'wp-optimizer'); ?></p>
             </div>
 
             <?php if ((int)($summary['total_operations'] ?? 0) <= 0): ?>
-                <?php echo $this->render_empty_state(__('No cache hits or misses recorded yet. Enable Database cache or WP_Query cache and browse the site to populate this tab.', 'wpopt')); ?>
+                <?php echo $this->render_empty_state(__('No cache hits or misses recorded yet. Enable Database cache or WP_Query cache and browse the site to populate this tab.', 'wp-optimizer')); ?>
             <?php else: ?>
                 <div class="wpopt-perf-cache-grid">
                     <?php echo $this->render_cache_summary_card($summary); ?>
                     <div class="wpopt-perf-chart">
-                        <h3><?php _e('Cumulative hit / miss distribution', 'wpopt'); ?></h3>
+                        <h3><?php _e('Cumulative hit / miss distribution', 'wp-optimizer'); ?></h3>
                         <?php echo $this->render_cumulative_cache_chart($summary, $layers); ?>
                     </div>
                 </div>
 
                 <block class="wps wpopt-perf-table">
-                    <h3><?php _e('Cache layers', 'wpopt'); ?></h3>
+                    <h3><?php _e('Cache layers', 'wp-optimizer'); ?></h3>
                     <?php echo $this->render_cache_layer_cards($layers); ?>
                 </block>
             <?php endif; ?>
@@ -1137,23 +1104,23 @@ class Mod_Performance_Monitor extends Module
         ?>
         <div class="wpopt-perf-shell">
             <div class="wpopt-perf-toolbar">
-                <p class="wpopt-muted"><?php echo esc_html(sprintf(__('Average plugin and theme footprint per sampled request across %s. Sort the list alphabetically, by observed time or by memory footprint.', 'wpopt'), strtolower($window['label']))); ?></p>
+                <p class="wpopt-muted"><?php echo esc_html(sprintf(__('Average plugin and theme footprint per sampled request across %s. Sort the list alphabetically, by observed time or by memory footprint.', 'wp-optimizer'), strtolower($window['label']))); ?></p>
             </div>
 
             <?php if (empty($rows)): ?>
-                <?php echo $this->render_empty_state(__('No plugin or theme footprint has been recorded yet. Generate a few requests after the upgrade to populate this tab.', 'wpopt')); ?>
+                <?php echo $this->render_empty_state(__('No plugin or theme footprint has been recorded yet. Generate a few requests after the upgrade to populate this tab.', 'wp-optimizer')); ?>
             <?php else: ?>
                 <div class="wpopt-perf-kpis">
-                    <div class="wpopt-perf-kpi"><span><?php _e('Components', 'wpopt'); ?></span><strong><?php echo number_format_i18n((int)$summary['components']); ?></strong></div>
-                    <div class="wpopt-perf-kpi"><span><?php _e('Plugins', 'wpopt'); ?></span><strong><?php echo number_format_i18n((int)$summary['plugins']); ?></strong></div>
-                    <div class="wpopt-perf-kpi"><span><?php _e('Themes', 'wpopt'); ?></span><strong><?php echo number_format_i18n((int)$summary['themes']); ?></strong></div>
-                    <div class="wpopt-perf-kpi"><span><?php _e('Avg observed time', 'wpopt'); ?></span><strong><?php echo esc_html($this->format_ms((float)$summary['observed_time_ms'])); ?></strong></div>
-                    <div class="wpopt-perf-kpi"><span><?php _e('Avg peak memory', 'wpopt'); ?></span><strong><?php echo esc_html(size_format((int)$summary['peak_memory'])); ?></strong></div>
-                    <div class="wpopt-perf-kpi"><span><?php _e('Avg queries', 'wpopt'); ?></span><strong><?php echo esc_html($this->format_avg_count((float)$summary['query_count'])); ?></strong></div>
+                    <div class="wpopt-perf-kpi"><span><?php _e('Components', 'wp-optimizer'); ?></span><strong><?php echo number_format_i18n((int)$summary['components']); ?></strong></div>
+                    <div class="wpopt-perf-kpi"><span><?php _e('Plugins', 'wp-optimizer'); ?></span><strong><?php echo number_format_i18n((int)$summary['plugins']); ?></strong></div>
+                    <div class="wpopt-perf-kpi"><span><?php _e('Themes', 'wp-optimizer'); ?></span><strong><?php echo number_format_i18n((int)$summary['themes']); ?></strong></div>
+                    <div class="wpopt-perf-kpi"><span><?php _e('Avg observed time', 'wp-optimizer'); ?></span><strong><?php echo esc_html($this->format_ms((float)$summary['observed_time_ms'])); ?></strong></div>
+                    <div class="wpopt-perf-kpi"><span><?php _e('Avg peak memory', 'wp-optimizer'); ?></span><strong><?php echo esc_html(size_format((int)$summary['peak_memory'])); ?></strong></div>
+                    <div class="wpopt-perf-kpi"><span><?php _e('Avg queries', 'wp-optimizer'); ?></span><strong><?php echo esc_html($this->format_avg_count((float)$summary['query_count'])); ?></strong></div>
                 </div>
 
                 <block class="wps wpopt-perf-table">
-                    <h3><?php _e('Component explorer', 'wpopt'); ?></h3>
+                    <h3><?php _e('Component explorer', 'wp-optimizer'); ?></h3>
                     <?php echo $this->render_component_explorer($rows); ?>
                 </block>
             <?php endif; ?>
@@ -1168,16 +1135,16 @@ class Mod_Performance_Monitor extends Module
         ?>
         <div class="wpopt-perf-shell">
             <div class="wpopt-perf-toolbar">
-                <p class="wpopt-muted"><?php _e('Cleanup and reset tools for the fixed 24-hour Performance Monitor retention window.', 'wpopt'); ?></p>
+                <p class="wpopt-muted"><?php _e('Cleanup and reset tools for the fixed 24-hour Performance Monitor retention window.', 'wp-optimizer'); ?></p>
             </div>
 
             <block class="wps wpopt-perf-table">
-                <h3><?php _e('Maintenance', 'wpopt'); ?></h3>
-                <p><?php echo esc_html(__('Only the latest 24 hours are kept. Older performance and slow-query records are removed automatically.', 'wpopt')); ?></p>
-                <form method="post" class="wpopt-perf-actions">
+                <h3><?php _e('Maintenance', 'wp-optimizer'); ?></h3>
+                <p><?php echo esc_html(__('Only the latest 24 hours are kept. Older performance and slow-query records are removed automatically.', 'wp-optimizer')); ?></p>
+                <form method="post" action="<?php echo esc_url(wps_module_panel_url($this->slug)); ?>" class="wpopt-perf-actions">
                     <?php RequestActions::nonce_field($this->action_hook); ?>
-                    <?php echo RequestActions::get_action_button($this->action_hook, 'reset_history', __('Reset history', 'wpopt'), 'wps wps-button wpopt-btn is-danger'); ?>
-                    <a class="wps wps-button wpopt-btn is-info" href="<?php echo esc_url(wps_module_setting_url('wpopt', $this->slug)); ?>"><?php _e('Open settings', 'wpopt'); ?></a>
+                    <?php echo RequestActions::get_action_button($this->action_hook, 'reset_history', __('Reset history', 'wp-optimizer'), 'wps wps-button wpopt-btn is-danger'); ?>
+                    <a class="wps wps-button wpopt-btn is-info" href="<?php echo esc_url(wps_module_setting_url('wpopt', $this->slug)); ?>"><?php _e('Open settings', 'wp-optimizer'); ?></a>
                 </form>
             </block>
         </div>
@@ -1536,9 +1503,7 @@ class Mod_Performance_Monitor extends Module
 
     private function collect_slow_query_samples(float $duration_ms, int $slow_threshold): array
     {
-        $query_entries = $this->get_query_log_entries();
-
-        if (!$this->query_capture_enabled || empty($query_entries)) {
+        if (!$this->query_capture_enabled) {
             return array();
         }
 
@@ -1552,7 +1517,11 @@ class Mod_Performance_Monitor extends Module
         $store_callers = $this->should_store_slow_query_callers();
         $caller_limit = $this->get_slow_query_caller_max_length();
 
-        foreach ($query_entries as $entry) {
+        $remaining = $this->query_log_limit;
+        foreach ($this->get_query_log_entries() as $entry) {
+            if ($remaining !== null && $remaining-- === 0) {
+                break;
+            }
             if (!is_array($entry)) {
                 continue;
             }
@@ -1737,13 +1706,72 @@ class Mod_Performance_Monitor extends Module
             }
 
             $sql = 'INSERT INTO ' . WPOPT_TABLE_SLOW_QUERIES . ' (request_log_id, blog_id, request_type, request_label, request_method, request_uri, sql_signature, sql_fingerprint, sql_query, query_time_ms, query_caller, created_at, created_at_gmt) VALUES ' . implode(', ', $placeholders);
-            $wpdb->query($wpdb->prepare($sql, $values));
-            $insert_id = max($insert_id, (int)$wpdb->insert_id);
+            if ($wpdb->query($wpdb->prepare($sql, $values)) > 0) {
+                $insert_id = max($insert_id, (int)$wpdb->insert_id);
+            }
         }
 
         return $insert_id;
     }
 
+    /** Resolve the shared storage cap for request history and Slow SQL samples. */
+    private function get_max_entries(): int
+    {
+        return max(1, (int)$this->option('monitor.max_entries', self::DEFAULT_MAX_ENTRIES));
+    }
+
+    /** Use bounded primary-key windows between full retention checkpoints. */
+    private function maybe_prune_table_after_write(string $table, int $max_rows, int $insert_id, bool $single_row = true): void
+    {
+        global $wpdb;
+
+        $headroom = get_transient('wpopt_perf_row_headroom_' . md5($table));
+        if (is_array($headroom) && ($headroom['limit'] ?? 0) === $max_rows
+            && $insert_id > ($headroom['latest_id'] ?? 0) && $insert_id <= ($headroom['through_id'] ?? 0)) {
+            if (empty($headroom['oldest_ids'])) {
+                if ($single_row) {
+                    return;
+                }
+
+                // MySQL reports the first ID of a multi-row insert. Check the
+                // upper boundary directly, including gaps and concurrent inserts.
+                $overflow = $wpdb->query($wpdb->prepare(
+                    'SELECT id FROM ' . $table . ' WHERE id > %d LIMIT 1',
+                    $headroom['through_id']
+                ));
+                if ($overflow === 0) {
+                    return;
+                }
+            }
+            else {
+                $recent = $this->read_retention_state($wpdb->prepare(
+                    'SELECT COUNT(*) AS total, COALESCE(MAX(id), 0) AS latest_id FROM (SELECT id FROM '
+                    . $table . ' WHERE id > %d ORDER BY id DESC LIMIT %d) AS recent_rows',
+                    $headroom['latest_id'], count($headroom['oldest_ids']) + 1
+                ));
+                if (is_array($recent) && (int)$recent['total'] > 0
+                    && (int)$recent['total'] <= count($headroom['oldest_ids'])
+                    && (int)$recent['latest_id'] <= $headroom['through_id']) {
+                    // A stable ID cutoff makes concurrent/late deletes idempotent.
+                    $wpdb->query($wpdb->prepare('DELETE FROM ' . $table . ' WHERE id <= %d',
+                        $headroom['oldest_ids'][(int)$recent['total'] - 1]));
+                    return;
+                }
+            }
+        }
+
+        $this->prune_table_to_row_limit($table, $max_rows);
+    }
+
+    /** Read live counts even when the database drop-in caches read accessors. */
+    private function read_retention_state(string $sql): ?array
+    {
+        global $wpdb;
+
+        return $wpdb->query($sql) === 1 ? $wpdb->get_row(null, ARRAY_A) : null;
+    }
+
+    /** Retain the newest rows without a descending OFFSET scan, including ID gaps. */
     private function prune_table_to_row_limit(string $table, int $max_rows): int
     {
         global $wpdb;
@@ -1752,23 +1780,49 @@ class Mod_Performance_Monitor extends Module
             return 0;
         }
 
-        $cutoff_id = (int)$wpdb->get_var(
-            $wpdb->prepare(
-                'SELECT id FROM ' . $table . ' ORDER BY id DESC LIMIT 1 OFFSET %d',
-                max(0, $max_rows - 1)
-            )
+        $state = $this->read_retention_state(
+            'SELECT COUNT(*) AS total, COALESCE(MAX(id), 0) AS latest_id FROM ' . $table
         );
-
-        if ($cutoff_id <= 0) {
+        if (!is_array($state) || !isset($state['total'], $state['latest_id'])) {
             return 0;
         }
 
-        return (int)$wpdb->query(
-            $wpdb->prepare(
-                'DELETE FROM ' . $table . ' WHERE id < %d',
-                $cutoff_id
-            )
-        );
+        $total = (int)$state['total'];
+        $deleted = 0;
+        if ($total > $max_rows) {
+            $deleted = $wpdb->query($wpdb->prepare(
+                'DELETE FROM ' . $table . ' ORDER BY id ASC LIMIT %d',
+                $total - $max_rows
+            ));
+            if ($deleted === false) {
+                return 0;
+            }
+        }
+
+        $headroom_key = 'wpopt_perf_row_headroom_' . md5($table);
+        $available_rows = max(0, $max_rows - ($total - (int)$deleted));
+        if ($available_rows > 0) {
+            set_transient($headroom_key, array(
+                'limit' => $max_rows,
+                'latest_id' => (int)$state['latest_id'],
+                'through_id' => (int)$state['latest_id'] + $available_rows,
+            ), HOUR_IN_SECONDS);
+        }
+        else {
+            $oldest_count = $wpdb->query($wpdb->prepare(
+                'SELECT id FROM ' . $table . ' ORDER BY id ASC LIMIT %d',
+                min(self::RETENTION_WINDOW_SIZE, $max_rows)
+            ));
+            if ($oldest_count > 0 && ($oldest_ids = $wpdb->get_col())) {
+                set_transient($headroom_key, array(
+                    'limit' => $max_rows,
+                    'latest_id' => (int)$state['latest_id'],
+                    'through_id' => (int)$state['latest_id'] + count($oldest_ids),
+                    'oldest_ids' => array_map('intval', $oldest_ids),
+                ), HOUR_IN_SECONDS);
+            }
+        }
+        return (int)$deleted;
     }
 
     private function cleanup_history(): int
@@ -1790,8 +1844,9 @@ class Mod_Performance_Monitor extends Module
             )
         );
 
-        $deleted_rows += $this->prune_table_to_row_limit(WPOPT_TABLE_SLOW_QUERIES, self::MAX_SLOW_QUERY_ROWS);
-        $deleted_rows += $this->prune_table_to_row_limit(WPOPT_TABLE_REQUEST_PERFORMANCE, self::MAX_REQUEST_HISTORY_ROWS);
+        $max_entries = $this->get_max_entries();
+        $deleted_rows += $this->prune_table_to_row_limit(WPOPT_TABLE_SLOW_QUERIES, $max_entries);
+        $deleted_rows += $this->prune_table_to_row_limit(WPOPT_TABLE_REQUEST_PERFORMANCE, $max_entries);
         $this->mark_cleanup_history_checked();
 
         return $deleted_rows;
@@ -1818,7 +1873,7 @@ class Mod_Performance_Monitor extends Module
 
     private function get_monitor_window(): array
     {
-        return array('label' => __('Last 24 hours', 'wpopt'), 'seconds' => DAY_IN_SECONDS, 'bucket' => 'hour', 'count' => 24);
+        return array('label' => __('Last 24 hours', 'wp-optimizer'), 'seconds' => DAY_IN_SECONDS, 'bucket' => 'hour', 'count' => 24);
     }
 
     private function get_monitor_from_gmt(): string
@@ -2007,7 +2062,7 @@ class Mod_Performance_Monitor extends Module
 
     private function get_component_snapshot(string $from_gmt): array
     {
-        $catalog = $this->get_component_catalog();
+        $catalog = array_column(array_merge($this->get_plugin_components(true), $this->get_theme_components(true)), null, 'key');
         $rows = array();
 
         foreach ($catalog as $component) {
@@ -2132,20 +2187,20 @@ class Mod_Performance_Monitor extends Module
     {
         return array(
             array(
-                'label'   => __('Database cache', 'wpopt'),
+                'label'   => __('Database cache', 'wp-optimizer'),
                 'hits'    => $summary['db_hits'],
                 'misses'  => $summary['db_misses'],
                 'total'   => $summary['db_total'],
                 'ratio'   => $summary['db_ratio'],
-                'context' => __('WP DB drop-in results reused from storage.', 'wpopt'),
+                'context' => __('WP DB drop-in results reused from storage.', 'wp-optimizer'),
             ),
             array(
-                'label'   => __('WP_Query cache', 'wpopt'),
+                'label'   => __('WP_Query cache', 'wp-optimizer'),
                 'hits'    => $summary['query_hits'],
                 'misses'  => $summary['query_misses'],
                 'total'   => $summary['query_total'],
                 'ratio'   => $summary['query_ratio'],
-                'context' => __('Cached post query results served before SQL execution.', 'wpopt'),
+                'context' => __('Cached post query results served before SQL execution.', 'wp-optimizer'),
             ),
         );
     }
@@ -2199,7 +2254,7 @@ class Mod_Performance_Monitor extends Module
 
     private function persist_cumulative_cache_metrics(array $request_metrics): void
     {
-        if (!function_exists('update_option')) {
+        if (!function_exists('wps') || !isset(wps('wpopt')->options)) {
             return;
         }
 
@@ -2228,7 +2283,8 @@ class Mod_Performance_Monitor extends Module
         $metrics['started_at'] = $metrics['started_at'] !== '' ? $metrics['started_at'] : $now;
         $metrics['updated_at'] = $now;
 
-        $this->update_persistent_cache_metrics($metrics);
+        wps('wpopt')->options->upsert(self::CACHE_METRICS_OBJ_ID, self::CACHE_METRICS_ITEM,
+            $metrics, self::CACHE_METRICS_CONTEXT);
     }
 
     private function reset_cumulative_cache_metrics(): void
@@ -2250,44 +2306,36 @@ class Mod_Performance_Monitor extends Module
         return $metrics;
     }
 
-    private function update_persistent_cache_metrics(array $metrics): bool
-    {
-        if (!function_exists('wps') || !isset(wps('wpopt')->options)) {
-            return false;
-        }
-
-        $existing = wps('wpopt')->options->get(self::CACHE_METRICS_OBJ_ID, self::CACHE_METRICS_ITEM, self::CACHE_METRICS_CONTEXT, null, false);
-
-        if (maybe_serialize($existing) === maybe_serialize($metrics)) {
-            return true;
-        }
-
-        return wps('wpopt')->options->update(self::CACHE_METRICS_OBJ_ID, self::CACHE_METRICS_ITEM, $metrics, self::CACHE_METRICS_CONTEXT);
-    }
-
+    /** Reuse positive and negative schema checks across sampled requests. */
     private function supports_component_profile_column(): bool
     {
-        static $supports = null;
-
-        if (is_bool($supports)) {
-            return $supports;
-        }
-
         global $wpdb;
 
         if (!defined('WPOPT_TABLE_REQUEST_PERFORMANCE')) {
-            $supports = false;
-            return $supports;
+            return false;
         }
 
-        $supports = !empty($wpdb->get_var(
+        static $supports = array();
+        $table = WPOPT_TABLE_REQUEST_PERFORMANCE;
+        if (isset($supports[$table])) {
+            return $supports[$table];
+        }
+
+        $key = 'wpopt_perf_component_column_' . md5($table);
+        $cached = get_transient($key);
+        if ($cached === 'present' || $cached === 'absent') {
+            return $supports[$table] = $cached === 'present';
+        }
+
+        $exists = $wpdb->get_var(
             $wpdb->prepare(
-                'SHOW COLUMNS FROM ' . WPOPT_TABLE_REQUEST_PERFORMANCE . ' LIKE %s',
+                'SHOW COLUMNS FROM ' . $table . ' WHERE Field = %s',
                 'component_profile_json'
             )
-        ));
+        ) === 'component_profile_json';
 
-        return $supports;
+        set_transient($key, $exists ? 'present' : 'absent', HOUR_IN_SECONDS);
+        return $supports[$table] = $exists;
     }
 
     private function build_request_component_profile_json(): string
@@ -2422,15 +2470,8 @@ class Mod_Performance_Monitor extends Module
 
     private function merge_query_component_metrics(): void
     {
-        $query_entries = $this->get_query_log_entries();
-
-        if (empty($query_entries)) {
-            return;
-        }
-
         $catalog = $this->get_component_catalog();
-
-        foreach ($query_entries as $entry) {
+        foreach ($this->get_query_log_entries() as $entry) {
             if (!is_array($entry)) {
                 continue;
             }
@@ -2452,49 +2493,21 @@ class Mod_Performance_Monitor extends Module
         }
     }
 
+    /** Keep the shutdown cutoff without copying the WordPress query log. */
     public function snapshot_query_log(): void
     {
         global $wpdb;
 
-        if (!isset($wpdb) || !is_object($wpdb) || !isset($wpdb->queries) || !is_array($wpdb->queries) || empty($wpdb->queries)) {
-            return;
+        if (!empty($wpdb->queries) && is_array($wpdb->queries)) {
+            $this->query_log_limit = count($wpdb->queries);
         }
-
-        $this->captured_query_snapshot = array_values((array)$wpdb->queries);
-    }
-
-    private function capture_query_entry(string $query, float $query_time, string $query_callstack, float $query_start, array $query_data = array()): void
-    {
-        if (!$this->query_capture_enabled || !$this->component_profiler_enabled) {
-            return;
-        }
-
-        $this->captured_query_entries[] = array(
-            $query,
-            $query_time,
-            $query_callstack,
-            $query_start,
-            $query_data,
-        );
     }
 
     private function get_query_log_entries(): array
     {
         global $wpdb;
 
-        if (!empty($this->captured_query_entries)) {
-            return $this->captured_query_entries;
-        }
-
-        if (!empty($this->captured_query_snapshot)) {
-            return $this->captured_query_snapshot;
-        }
-
-        if (isset($wpdb) && is_object($wpdb) && isset($wpdb->queries) && is_array($wpdb->queries) && !empty($wpdb->queries)) {
-            return array_values((array)$wpdb->queries);
-        }
-
-        return array();
+        return is_array($wpdb->queries ?? null) ? $wpdb->queries : array();
     }
 
     private function capture_component_load_footprint(array $preferred_keys = array()): void
@@ -2663,7 +2676,7 @@ class Mod_Performance_Monitor extends Module
             'key'       => (string)($row['key'] ?? ''),
             'type'      => (string)($row['type'] ?? 'plugin'),
             'slug'      => (string)($row['slug'] ?? ''),
-            'label'     => (string)($row['label'] ?? $row['slug'] ?? __('Unknown component', 'wpopt')),
+            'label'     => (string)($row['label'] ?? $row['slug'] ?? __('Unknown component', 'wp-optimizer')),
             'version'   => (string)($row['version'] ?? ''),
             'author'    => sanitize_text_field((string)($row['author'] ?? '')),
             'author_url'=> esc_url_raw((string)($row['author_url'] ?? '')),
@@ -2688,25 +2701,23 @@ class Mod_Performance_Monitor extends Module
 
     private function get_component_catalog(): array
     {
-        if (!empty($this->component_catalog)) {
+        if ($this->component_catalog !== null) {
             return $this->component_catalog;
+        }
+
+        // WordPress metadata lookups dispatch hooks and can log SQL during initialization.
+        $this->building_component_catalog = true;
+        try {
+            $components = array_merge($this->get_plugin_components(false), $this->get_theme_components(false));
+        }
+        finally {
+            $this->building_component_catalog = false;
         }
 
         $catalog = array();
         $matchers = array();
 
-        foreach ($this->get_active_plugin_components() as $component) {
-            $catalog[$component['key']] = $component;
-            if (!empty($component['is_active'])) {
-                $matchers[] = array(
-                    'key'  => $component['key'],
-                    'mode' => $component['match_mode'],
-                    'path' => $component['match_path'],
-                );
-            }
-        }
-
-        foreach ($this->get_active_theme_components() as $component) {
+        foreach ($components as $component) {
             $catalog[$component['key']] = $component;
             if (!empty($component['is_active'])) {
                 $matchers[] = array(
@@ -2727,13 +2738,12 @@ class Mod_Performance_Monitor extends Module
         return $this->component_catalog;
     }
 
-    private function get_active_plugin_components(): array
+    private function get_plugin_components(bool $include_inactive): array
     {
         if (!function_exists('get_plugins') && defined('ABSPATH')) {
             require_once ABSPATH . 'wp-admin/includes/plugin.php';
         }
 
-        $all_plugins = function_exists('get_plugins') ? (array)get_plugins() : array();
         $active_plugins = array_map('strval', (array)get_option('active_plugins', array()));
 
         if (function_exists('wp_get_active_network_plugins')) {
@@ -2742,11 +2752,26 @@ class Mod_Performance_Monitor extends Module
             }
         }
 
-        $active_plugins = array_values(array_unique(array_filter($active_plugins)));
+        $active_plugins = array_fill_keys(array_filter($active_plugins), true);
         $components = array();
 
-        foreach ($all_plugins as $plugin_file => $metadata) {
-            $metadata = $all_plugins[$plugin_file] ?? array();
+        if ($include_inactive) {
+            $plugins = function_exists('get_plugins') ? (array)get_plugins() : array();
+        }
+        else {
+            $plugins = array();
+            foreach (array_keys($active_plugins) as $plugin_file) {
+                $path = WP_PLUGIN_DIR . '/' . $plugin_file;
+                if (!validate_file($plugin_file) && is_file($path)) {
+                    $metadata = get_plugin_data($path, false, false);
+                    if (!empty($metadata['Name'])) {
+                        $plugins[$plugin_file] = $metadata;
+                    }
+                }
+            }
+        }
+
+        foreach ($plugins as $plugin_file => $metadata) {
             $main_file = $this->normalize_path_for_matching(WP_PLUGIN_DIR . '/' . ltrim($plugin_file, '/\\'));
             $relative_dir = trim(str_replace('\\', '/', dirname($plugin_file)), './');
             $plugin_slug = $relative_dir !== '' ? $relative_dir : sanitize_title(pathinfo($plugin_file, PATHINFO_FILENAME));
@@ -2762,7 +2787,7 @@ class Mod_Performance_Monitor extends Module
                 'author_url' => esc_url_raw((string)($metadata['AuthorURI'] ?? '')),
                 'site_url'   => esc_url_raw((string)($metadata['PluginURI'] ?? '')),
                 'description'=> sanitize_text_field(wp_strip_all_tags((string)($metadata['Description'] ?? ''))),
-                'is_active'  => in_array($plugin_file, $active_plugins, true) ? 1 : 0,
+                'is_active'  => isset($active_plugins[$plugin_file]) ? 1 : 0,
                 'match_mode' => $is_single_file ? 'file' : 'dir',
                 'match_path' => $is_single_file ? $main_file : trailingslashit($this->normalize_path_for_matching(dirname($main_file))),
             );
@@ -2771,7 +2796,7 @@ class Mod_Performance_Monitor extends Module
         return $components;
     }
 
-    private function get_active_theme_components(): array
+    private function get_theme_components(bool $include_inactive): array
     {
         if (!function_exists('wp_get_theme')) {
             return array();
@@ -2783,7 +2808,15 @@ class Mod_Performance_Monitor extends Module
             return array();
         }
 
-        $themes = function_exists('wp_get_themes') ? wp_get_themes() : array();
+        if ($include_inactive) {
+            $themes = function_exists('wp_get_themes') ? wp_get_themes() : array();
+        }
+        else {
+            $themes = array($active_theme->get_stylesheet() => $active_theme);
+            if ($parent = $active_theme->parent()) {
+                $themes[$parent->get_stylesheet()] = $parent;
+            }
+        }
         $components = array();
 
         foreach ($themes as $stylesheet => $theme) {
@@ -2806,47 +2839,46 @@ class Mod_Performance_Monitor extends Module
         return $components;
     }
 
-    private function resolve_component_from_callable($callable): ?array
+    /** Resolve callback ownership and whether it requires direct by-reference dispatch. */
+    private function get_callable_profile($callable): ?array
     {
-        $cache_key = $this->build_callable_component_cache_key($callable);
-
-        if ($cache_key !== '' && array_key_exists($cache_key, $this->callable_component_cache)) {
-            return $this->callable_component_cache[$cache_key];
+        $key = $callable instanceof \Closure ? '' : $this->build_callable_component_cache_key($callable);
+        if ($key !== '' && array_key_exists($key, $this->callable_component_cache)) {
+            return $this->callable_component_cache[$key];
         }
 
-        $file = $this->resolve_callable_file($callable);
-        $component = $file !== '' ? $this->resolve_component_from_file($file) : null;
-
-        if ($cache_key !== '') {
-            $this->callable_component_cache[$cache_key] = $component;
-        }
-
-        return $component;
-    }
-
-    private function resolve_callable_file($callable): string
-    {
+        $profile = null;
         try {
             if (is_array($callable) && isset($callable[0], $callable[1])) {
                 $reflection = new \ReflectionMethod($callable[0], (string)$callable[1]);
-                return $this->normalize_path_for_matching((string)$reflection->getFileName());
             }
-
-            if (is_string($callable) && strpos($callable, '::') !== false) {
+            elseif (is_string($callable) && strpos($callable, '::') !== false) {
                 $reflection = new \ReflectionMethod($callable);
-                return $this->normalize_path_for_matching((string)$reflection->getFileName());
             }
-
-            if (is_string($callable) || $callable instanceof \Closure) {
+            elseif (is_string($callable) || $callable instanceof \Closure) {
                 $reflection = new \ReflectionFunction($callable);
-                return $this->normalize_path_for_matching((string)$reflection->getFileName());
             }
-        }
-        catch (\ReflectionException $exception) {
-            return '';
+
+            $file = isset($reflection) ? (string)$reflection->getFileName() : '';
+            $component = $file === '' ? null : $this->resolve_component_from_file($file);
+            if ($component !== null) {
+                $reference = false;
+                foreach ($reflection->getParameters() as $parameter) {
+                    if ($parameter->isPassedByReference()) {
+                        $reference = true;
+                        break;
+                    }
+                }
+                $profile = array('component' => $component, 'reference' => $reference);
+            }
+        } catch (\ReflectionException $exception) {
+            // WordPress can contain callbacks that are not reflectable.
         }
 
-        return '';
+        if ($key !== '') {
+            $this->callable_component_cache[$key] = $profile;
+        }
+        return $profile;
     }
 
     private function resolve_component_candidates_from_backtrace(array $trace): array
@@ -2882,22 +2914,15 @@ class Mod_Performance_Monitor extends Module
     private function resolve_component_for_query(string $query, $query_callstack): ?array
     {
         $current_component = $this->get_current_profiled_component();
+        if ($current_component !== null && !$this->is_wp_optimizer_component($current_component)) {
+            return $current_component;
+        }
+
         $candidates = $this->resolve_component_candidates_from_query_callstack($query_callstack);
         $trace_component = $this->select_component_from_query_trace($candidates, $query);
 
-        if (!empty($current_component)) {
-            if ($this->is_wp_optimizer_component($current_component)) {
-                if (!empty($trace_component) && !$this->is_wp_optimizer_component($trace_component)) {
-                    return $trace_component;
-                }
-
-                if ($this->query_looks_wp_optimizer_owned($query)) {
-                    return $current_component;
-                }
-
-                return $trace_component;
-            }
-
+        if ($current_component !== null && ($trace_component === null || $this->is_wp_optimizer_component($trace_component))
+            && $this->query_looks_wp_optimizer_owned($query)) {
             return $current_component;
         }
 
@@ -3063,35 +3088,10 @@ class Mod_Performance_Monitor extends Module
             return 'function:' . $callable;
         }
 
-        if ($callable instanceof \Closure) {
-            return 'closure:' . spl_object_hash($callable);
-        }
-
         return '';
     }
 
-    private function build_hook_callbacks_signature(array $callbacks): string
-    {
-        $parts = array();
-
-        foreach ($callbacks as $callback_id => $callback) {
-            $parts[] = (string)$callback_id . ':' . absint($callback['accepted_args'] ?? 0);
-        }
-
-        return md5(implode('|', $parts));
-    }
-
-    private function build_profiler_wrapper_id(string $type, string $hook_name, string $priority, string $callback_id): string
-    {
-        return '__wpopt_prof_' . $type . '__' . md5($hook_name . '|' . $priority . '|' . $callback_id);
-    }
-
-    private function is_profiler_wrapper_id(string $callback_id): bool
-    {
-        return strpos($callback_id, '__wpopt_prof_') === 0;
-    }
-
-    private function start_component_callback_profile(string $profile_key, string $hook_name, array $component): void
+    private function start_component_callback_profile(string $profile_key, array $component): void
     {
         $frame = array(
             'started_at' => microtime(true),
@@ -3107,7 +3107,7 @@ class Mod_Performance_Monitor extends Module
         );
     }
 
-    private function stop_component_callback_profile(string $profile_key, string $hook_name, array $component): void
+    private function stop_component_callback_profile(string $profile_key, array $component): void
     {
         if (empty($this->callback_profile_stack[$profile_key])) {
             return;
@@ -3370,7 +3370,7 @@ class Mod_Performance_Monitor extends Module
 
         ob_start();
         ?>
-        <svg viewBox="0 0 <?php echo $width; ?> <?php echo $height; ?>" width="100%" height="280" role="img" aria-label="<?php esc_attr_e('Average response time by request type', 'wpopt'); ?>">
+        <svg viewBox="0 0 <?php echo $width; ?> <?php echo $height; ?>" width="100%" height="280" role="img" aria-label="<?php esc_attr_e('Average response time by request type', 'wp-optimizer'); ?>">
             <line x1="<?php echo $padding_left; ?>" y1="<?php echo $padding_top; ?>" x2="<?php echo $padding_left; ?>" y2="<?php echo $padding_top + $plot_height; ?>" stroke="#cbd5e1" stroke-width="1"/>
             <line x1="<?php echo $padding_left; ?>" y1="<?php echo $padding_top + $plot_height; ?>" x2="<?php echo $padding_left + $plot_width; ?>" y2="<?php echo $padding_top + $plot_height; ?>" stroke="#cbd5e1" stroke-width="1"/>
             <text x="10" y="<?php echo $padding_top + 10; ?>" fill="#64748b" font-size="11"><?php echo esc_html($this->format_ms($max_value)); ?></text>
@@ -3386,8 +3386,8 @@ class Mod_Performance_Monitor extends Module
                 <rect x="<?php echo round($x, 2); ?>" y="<?php echo round($y, 2); ?>" width="<?php echo round($bar_width, 2); ?>" height="<?php echo round($bar_height, 2); ?>" rx="10" fill="<?php echo esc_attr($color); ?>" opacity="0.92"></rect>
                 <text x="<?php echo round($x + ($bar_width / 2), 2); ?>" y="<?php echo max(12, round($y - 6, 2)); ?>" text-anchor="middle" fill="#0f172a" font-size="11"><?php echo esc_html($this->format_ms($value)); ?></text>
                 <text x="<?php echo round($x + ($bar_width / 2), 2); ?>" y="<?php echo $padding_top + $plot_height + 18; ?>" text-anchor="middle" fill="#334155" font-size="11"><?php echo esc_html($this->short_label($this->humanize_type($row['request_type']), 10)); ?></text>
-                <text x="<?php echo round($x + ($bar_width / 2), 2); ?>" y="<?php echo $padding_top + $plot_height + 34; ?>" text-anchor="middle" fill="#64748b" font-size="10"><?php echo esc_html(sprintf(_n('%s hit', '%s hits', (int)$row['hits'], 'wpopt'), number_format_i18n((int)$row['hits']))); ?></text>
-                <text x="<?php echo round($x + ($bar_width / 2), 2); ?>" y="<?php echo $padding_top + $plot_height + 48; ?>" text-anchor="middle" fill="#64748b" font-size="10"><?php echo esc_html(sprintf(_n('%s slow', '%s slow', (int)$row['slow_hits'], 'wpopt'), number_format_i18n((int)$row['slow_hits']))); ?></text>
+                <text x="<?php echo round($x + ($bar_width / 2), 2); ?>" y="<?php echo $padding_top + $plot_height + 34; ?>" text-anchor="middle" fill="#64748b" font-size="10"><?php echo esc_html(sprintf(_n('%s hit', '%s hits', (int)$row['hits'], 'wp-optimizer'), number_format_i18n((int)$row['hits']))); ?></text>
+                <text x="<?php echo round($x + ($bar_width / 2), 2); ?>" y="<?php echo $padding_top + $plot_height + 48; ?>" text-anchor="middle" fill="#64748b" font-size="10"><?php echo esc_html(sprintf(_n('%s slow', '%s slow', (int)$row['slow_hits'], 'wp-optimizer'), number_format_i18n((int)$row['slow_hits']))); ?></text>
             <?php endforeach; ?>
         </svg>
         <?php
@@ -3422,7 +3422,7 @@ class Mod_Performance_Monitor extends Module
                 <?php $legend_index++; ?>
             <?php endforeach; ?>
         </div>
-        <svg viewBox="0 0 <?php echo $width; ?> <?php echo $height; ?>" width="100%" height="280" role="img" aria-label="<?php esc_attr_e('Response time trend', 'wpopt'); ?>">
+        <svg viewBox="0 0 <?php echo $width; ?> <?php echo $height; ?>" width="100%" height="280" role="img" aria-label="<?php esc_attr_e('Response time trend', 'wp-optimizer'); ?>">
             <line x1="<?php echo $padding_left; ?>" y1="<?php echo $padding_top; ?>" x2="<?php echo $padding_left; ?>" y2="<?php echo $padding_top + $plot_height; ?>" stroke="#cbd5e1" stroke-width="1"/>
             <line x1="<?php echo $padding_left; ?>" y1="<?php echo $padding_top + $plot_height; ?>" x2="<?php echo $padding_left + $plot_width; ?>" y2="<?php echo $padding_top + $plot_height; ?>" stroke="#cbd5e1" stroke-width="1"/>
             <?php for ($i = 0; $i < 4; $i++): ?>
@@ -3474,49 +3474,49 @@ class Mod_Performance_Monitor extends Module
         ob_start();
         ?>
         <div class="wpopt-perf-cache-summary">
-            <span class="wpopt-perf-cache-badge"><?php _e('Cumulative cache ratio', 'wpopt'); ?></span>
+            <span class="wpopt-perf-cache-badge"><?php _e('Cumulative cache ratio', 'wp-optimizer'); ?></span>
             <div class="wpopt-perf-cache-ring-wrap">
                 <div class="wpopt-perf-cache-ring-box">
                     <div class="wpopt-perf-cache-ring" data-wpopt-style-ratio="<?php echo esc_attr(round((float)$summary['hit_ratio'], 3)); ?>"></div>
                     <div class="wpopt-perf-cache-ring-copy">
                         <div>
                             <strong><?php echo esc_html($this->format_percent((float)$summary['hit_ratio'])); ?></strong>
-                            <span><?php _e('Hit ratio', 'wpopt'); ?></span>
+                            <span><?php _e('Hit ratio', 'wp-optimizer'); ?></span>
                         </div>
                     </div>
                 </div>
 
                 <div class="wpopt-perf-cache-mini-grid">
                     <div class="wpopt-perf-cache-mini">
-                        <span><?php _e('Hits', 'wpopt'); ?></span>
+                        <span><?php _e('Hits', 'wp-optimizer'); ?></span>
                         <strong><?php echo number_format_i18n((int)$summary['total_hits']); ?></strong>
                     </div>
                     <div class="wpopt-perf-cache-mini">
-                        <span><?php _e('Misses', 'wpopt'); ?></span>
+                        <span><?php _e('Misses', 'wp-optimizer'); ?></span>
                         <strong><?php echo number_format_i18n((int)$summary['total_misses']); ?></strong>
                     </div>
                     <div class="wpopt-perf-cache-mini">
-                        <span><?php _e('Tracked requests', 'wpopt'); ?></span>
+                        <span><?php _e('Tracked requests', 'wp-optimizer'); ?></span>
                         <strong><?php echo number_format_i18n((int)$summary['tracked_requests']); ?></strong>
                     </div>
                     <div class="wpopt-perf-cache-mini">
-                        <span><?php _e('Operations', 'wpopt'); ?></span>
+                        <span><?php _e('Operations', 'wp-optimizer'); ?></span>
                         <strong><?php echo number_format_i18n((int)$summary['total_operations']); ?></strong>
                     </div>
                 </div>
             </div>
-            <p><?php _e('The ratio is computed from cumulative cache reads that returned a saved result versus reads that had to fall back to origin work.', 'wpopt'); ?></p>
+            <p><?php _e('The ratio is computed from cumulative cache reads that returned a saved result versus reads that had to fall back to origin work.', 'wp-optimizer'); ?></p>
             <?php if ($started_at !== '' || $updated_at !== ''): ?>
                 <p class="wpopt-muted wpopt-perf-meta-note">
                     <?php
                     $meta = array();
 
                     if ($started_at !== '') {
-                        $meta[] = sprintf(__('Since %s', 'wpopt'), $started_at);
+                        $meta[] = sprintf(__('Since %s', 'wp-optimizer'), $started_at);
                     }
 
                     if ($updated_at !== '') {
-                        $meta[] = sprintf(__('Last update %s', 'wpopt'), $updated_at);
+                        $meta[] = sprintf(__('Last update %s', 'wp-optimizer'), $updated_at);
                     }
 
                     echo esc_html(implode(' | ', $meta));
@@ -3532,7 +3532,7 @@ class Mod_Performance_Monitor extends Module
     {
         $rows = array_merge(array(
             array(
-                'label'  => __('Overall cache', 'wpopt'),
+                'label'  => __('Overall cache', 'wp-optimizer'),
                 'hits'   => (int)$summary['total_hits'],
                 'misses' => (int)$summary['total_misses'],
                 'total'  => (int)$summary['total_operations'],
@@ -3561,11 +3561,11 @@ class Mod_Performance_Monitor extends Module
         ob_start();
         ?>
         <div class="wpopt-perf-legend">
-            <span><i class="wpopt-perf-swatch" data-wpopt-style-bg="#0f766e"></i><?php _e('Hits', 'wpopt'); ?></span>
-            <span><i class="wpopt-perf-swatch" data-wpopt-style-bg="#ea580c"></i><?php _e('Misses', 'wpopt'); ?></span>
-            <span><i class="wpopt-perf-swatch" data-wpopt-style-bg="#cbd5e1"></i><?php _e('Relative operations volume', 'wpopt'); ?></span>
+            <span><i class="wpopt-perf-swatch" data-wpopt-style-bg="#0f766e"></i><?php _e('Hits', 'wp-optimizer'); ?></span>
+            <span><i class="wpopt-perf-swatch" data-wpopt-style-bg="#ea580c"></i><?php _e('Misses', 'wp-optimizer'); ?></span>
+            <span><i class="wpopt-perf-swatch" data-wpopt-style-bg="#cbd5e1"></i><?php _e('Relative operations volume', 'wp-optimizer'); ?></span>
         </div>
-        <svg viewBox="0 0 <?php echo $width; ?> <?php echo $height; ?>" width="100%" height="<?php echo esc_attr($height); ?>" role="img" aria-label="<?php esc_attr_e('Cumulative cache hits and misses by layer', 'wpopt'); ?>">
+        <svg viewBox="0 0 <?php echo $width; ?> <?php echo $height; ?>" width="100%" height="<?php echo esc_attr($height); ?>" role="img" aria-label="<?php esc_attr_e('Cumulative cache hits and misses by layer', 'wp-optimizer'); ?>">
             <line x1="<?php echo $padding_left; ?>" y1="<?php echo $padding_top; ?>" x2="<?php echo $padding_left; ?>" y2="<?php echo $padding_top + $plot_height; ?>" stroke="#cbd5e1" stroke-width="1"/>
             <line x1="<?php echo $padding_left; ?>" y1="<?php echo $padding_top + $plot_height; ?>" x2="<?php echo $padding_left + $plot_width; ?>" y2="<?php echo $padding_top + $plot_height; ?>" stroke="#cbd5e1" stroke-width="1"/>
             <?php for ($i = 0; $i < 4; $i++): ?>
@@ -3590,16 +3590,16 @@ class Mod_Performance_Monitor extends Module
                 $miss_width = max(0, $active_width - $hit_width);
                 ?>
                 <text x="12" y="<?php echo round($track_y + 5, 2); ?>" fill="#0f172a" font-size="13" font-weight="700"><?php echo esc_html((string)$row['label']); ?></text>
-                <text x="12" y="<?php echo round($track_y + 22, 2); ?>" fill="#64748b" font-size="11"><?php echo esc_html(sprintf(__('%1$s ops | %2$s hit ratio', 'wpopt'), number_format_i18n($total), $this->format_percent($ratio))); ?></text>
+                <text x="12" y="<?php echo round($track_y + 22, 2); ?>" fill="#64748b" font-size="11"><?php echo esc_html(sprintf(__('%1$s ops | %2$s hit ratio', 'wp-optimizer'), number_format_i18n($total), $this->format_percent($ratio))); ?></text>
                 <rect x="<?php echo $padding_left; ?>" y="<?php echo round($track_y, 2); ?>" width="<?php echo round($track_width, 2); ?>" height="<?php echo $bar_height; ?>" rx="9" fill="#e2e8f0"/>
                 <?php if ($hit_width > 0): ?>
                     <rect x="<?php echo $padding_left; ?>" y="<?php echo round($track_y, 2); ?>" width="<?php echo round($hit_width, 2); ?>" height="<?php echo $bar_height; ?>" rx="9" fill="#0f766e">
-                        <title><?php echo esc_html(sprintf(__('Hits: %s', 'wpopt'), number_format_i18n($hit))); ?></title>
+                        <title><?php echo esc_html(sprintf(__('Hits: %s', 'wp-optimizer'), number_format_i18n($hit))); ?></title>
                     </rect>
                 <?php endif; ?>
                 <?php if ($miss_width > 0): ?>
                     <rect x="<?php echo round($padding_left + $hit_width, 2); ?>" y="<?php echo round($track_y, 2); ?>" width="<?php echo round($miss_width, 2); ?>" height="<?php echo $bar_height; ?>" rx="9" fill="#ea580c">
-                        <title><?php echo esc_html(sprintf(__('Misses: %s', 'wpopt'), number_format_i18n($miss))); ?></title>
+                        <title><?php echo esc_html(sprintf(__('Misses: %s', 'wp-optimizer'), number_format_i18n($miss))); ?></title>
                     </rect>
                 <?php endif; ?>
                 <?php if ($total > 0): ?>
@@ -3635,15 +3635,15 @@ class Mod_Performance_Monitor extends Module
                     </div>
                     <div class="wpopt-perf-cache-layer-stats">
                         <div>
-                            <span><?php _e('Hits', 'wpopt'); ?></span>
+                            <span><?php _e('Hits', 'wp-optimizer'); ?></span>
                             <b><?php echo number_format_i18n((int)$layer['hits']); ?></b>
                         </div>
                         <div>
-                            <span><?php _e('Misses', 'wpopt'); ?></span>
+                            <span><?php _e('Misses', 'wp-optimizer'); ?></span>
                             <b><?php echo number_format_i18n((int)$layer['misses']); ?></b>
                         </div>
                         <div>
-                            <span><?php _e('Ops', 'wpopt'); ?></span>
+                            <span><?php _e('Ops', 'wp-optimizer'); ?></span>
                             <b><?php echo number_format_i18n((int)$layer['total']); ?></b>
                         </div>
                     </div>
@@ -3659,7 +3659,7 @@ class Mod_Performance_Monitor extends Module
         $rows = array_values($rows);
 
         if (empty($rows)) {
-            return $this->render_empty_state(__('No plugin or theme data available yet.', 'wpopt'));
+            return $this->render_empty_state(__('No plugin or theme data available yet.', 'wp-optimizer'));
         }
 
         $max_time = max(1.0, ...array_map(static fn(array $row): float => max(0.0, (float)$row['observed_time_ms']), $rows));
@@ -3678,9 +3678,9 @@ class Mod_Performance_Monitor extends Module
         ?>
         <div class="wpopt-perf-component-shell">
             <div class="wpopt-perf-component-controls">
-                <button type="button" class="wpopt-perf-component-sort is-active" data-sort-mode="time"><?php _e('Sort by time', 'wpopt'); ?></button>
-                <button type="button" class="wpopt-perf-component-sort" data-sort-mode="alpha"><?php _e('Sort A-Z', 'wpopt'); ?></button>
-                <button type="button" class="wpopt-perf-component-sort" data-sort-mode="memory"><?php _e('Sort by memory', 'wpopt'); ?></button>
+                <button type="button" class="wpopt-perf-component-sort is-active" data-sort-mode="time"><?php _e('Sort by time', 'wp-optimizer'); ?></button>
+                <button type="button" class="wpopt-perf-component-sort" data-sort-mode="alpha"><?php _e('Sort A-Z', 'wp-optimizer'); ?></button>
+                <button type="button" class="wpopt-perf-component-sort" data-sort-mode="memory"><?php _e('Sort by memory', 'wp-optimizer'); ?></button>
             </div>
             <div class="wpopt-perf-component-grid">
                 <div class="wpopt-perf-component-list" role="list">
@@ -3707,14 +3707,14 @@ class Mod_Performance_Monitor extends Module
                                     </span>
                                     <span class="wpopt-perf-component-main">
                                         <strong><?php echo esc_html($this->format_ms((float)$row['observed_time_ms'])); ?></strong>
-                                        <small><?php _e('Avg observed time', 'wpopt'); ?></small>
+                                        <small><?php _e('Avg observed time', 'wp-optimizer'); ?></small>
                                     </span>
                                 </span>
                                 <span class="wpopt-perf-component-meter"><span data-wpopt-style-width="<?php echo esc_attr($width); ?>"></span></span>
                                 <span class="wpopt-perf-component-chips">
-                                    <span class="wpopt-perf-component-chip"><b><?php echo esc_html(size_format((int)$row['peak_memory'])); ?></b><?php _e('Avg peak memory', 'wpopt'); ?></span>
-                                    <span class="wpopt-perf-component-chip"><b><?php echo esc_html($this->format_avg_count((float)$row['query_count'])); ?></b><?php _e('Avg queries', 'wpopt'); ?></span>
-                                    <span class="wpopt-perf-component-chip"><b><?php echo number_format_i18n((int)$row['file_count']); ?></b><?php _e('Files', 'wpopt'); ?></span>
+                                    <span class="wpopt-perf-component-chip"><b><?php echo esc_html(size_format((int)$row['peak_memory'])); ?></b><?php _e('Avg peak memory', 'wp-optimizer'); ?></span>
+                                    <span class="wpopt-perf-component-chip"><b><?php echo esc_html($this->format_avg_count((float)$row['query_count'])); ?></b><?php _e('Avg queries', 'wp-optimizer'); ?></span>
+                                    <span class="wpopt-perf-component-chip"><b><?php echo number_format_i18n((int)$row['file_count']); ?></b><?php _e('Files', 'wp-optimizer'); ?></span>
                                 </span>
                             </span>
                         </button>
@@ -3829,47 +3829,47 @@ class Mod_Performance_Monitor extends Module
         ?>
         <div class="wpopt-perf-component-detail-head">
             <h4><?php echo esc_html((string)$row['label']); ?></h4>
-            <p><?php echo esc_html(__('Average load time, callback time, SQL time and memory footprint per sampled request for this component within the last 24 hours. Values are delta-based for the component, not cumulative from request start.', 'wpopt')); ?></p>
+            <p><?php echo esc_html(__('Average load time, callback time, SQL time and memory footprint per sampled request for this component within the last 24 hours. Values are delta-based for the component, not cumulative from request start.', 'wp-optimizer')); ?></p>
         </div>
         <div class="wpopt-perf-component-metrics">
-            <div><span><?php _e('Avg observed time', 'wpopt'); ?></span><strong><?php echo esc_html($this->format_ms((float)$row['observed_time_ms'])); ?></strong></div>
-            <div><span><?php _e('Avg load time', 'wpopt'); ?></span><strong><?php echo esc_html($this->format_ms((float)($row['load_time_ms'] ?? 0))); ?></strong></div>
-            <div><span><?php _e('Avg callback time', 'wpopt'); ?></span><strong><?php echo esc_html($this->format_ms((float)$row['callback_time_ms'])); ?></strong></div>
-            <div><span><?php _e('Avg SQL time', 'wpopt'); ?></span><strong><?php echo esc_html($this->format_ms((float)$row['sql_time_ms'])); ?></strong></div>
-            <div><span><?php _e('Avg peak memory', 'wpopt'); ?></span><strong><?php echo esc_html(size_format((int)$row['peak_memory'])); ?></strong></div>
-            <div><span><?php _e('Avg allocated', 'wpopt'); ?></span><strong><?php echo esc_html(size_format((int)$row['memory_allocated'])); ?></strong></div>
-            <div><span><?php _e('Requests', 'wpopt'); ?></span><strong><?php echo number_format_i18n((int)$row['requests']); ?></strong></div>
+            <div><span><?php _e('Avg observed time', 'wp-optimizer'); ?></span><strong><?php echo esc_html($this->format_ms((float)$row['observed_time_ms'])); ?></strong></div>
+            <div><span><?php _e('Avg load time', 'wp-optimizer'); ?></span><strong><?php echo esc_html($this->format_ms((float)($row['load_time_ms'] ?? 0))); ?></strong></div>
+            <div><span><?php _e('Avg callback time', 'wp-optimizer'); ?></span><strong><?php echo esc_html($this->format_ms((float)$row['callback_time_ms'])); ?></strong></div>
+            <div><span><?php _e('Avg SQL time', 'wp-optimizer'); ?></span><strong><?php echo esc_html($this->format_ms((float)$row['sql_time_ms'])); ?></strong></div>
+            <div><span><?php _e('Avg peak memory', 'wp-optimizer'); ?></span><strong><?php echo esc_html(size_format((int)$row['peak_memory'])); ?></strong></div>
+            <div><span><?php _e('Avg allocated', 'wp-optimizer'); ?></span><strong><?php echo esc_html(size_format((int)$row['memory_allocated'])); ?></strong></div>
+            <div><span><?php _e('Requests', 'wp-optimizer'); ?></span><strong><?php echo number_format_i18n((int)$row['requests']); ?></strong></div>
         </div>
         <div class="wpopt-perf-component-meta">
             <div class="wpopt-perf-component-section">
                 <div class="wpopt-perf-component-section-head">
-                    <span><?php _e('Component profile', 'wpopt'); ?></span>
-                    <strong><?php _e('Details', 'wpopt'); ?></strong>
+                    <span><?php _e('Component profile', 'wp-optimizer'); ?></span>
+                    <strong><?php _e('Details', 'wp-optimizer'); ?></strong>
                 </div>
                 <div class="wpopt-perf-component-facts">
                     <div class="wpopt-perf-component-fact">
-                        <span><?php _e('Version', 'wpopt'); ?></span>
-                        <strong><?php echo esc_html((string)($row['version'] !== '' ? $row['version'] : __('Not available', 'wpopt'))); ?></strong>
+                        <span><?php _e('Version', 'wp-optimizer'); ?></span>
+                        <strong><?php echo esc_html((string)($row['version'] !== '' ? $row['version'] : __('Not available', 'wp-optimizer'))); ?></strong>
                     </div>
                     <div class="wpopt-perf-component-fact">
-                        <span><?php _e('Author', 'wpopt'); ?></span>
-                        <strong><?php echo esc_html((string)(($row['author'] ?? '') !== '' ? $row['author'] : __('Not available', 'wpopt'))); ?></strong>
+                        <span><?php _e('Author', 'wp-optimizer'); ?></span>
+                        <strong><?php echo esc_html((string)(($row['author'] ?? '') !== '' ? $row['author'] : __('Not available', 'wp-optimizer'))); ?></strong>
                     </div>
                     <?php if (!empty($row['site_url'])): ?>
                         <a class="wpopt-perf-component-link" href="<?php echo esc_url((string)$row['site_url']); ?>" target="_blank" rel="noopener noreferrer">
-                            <span><?php _e('Site', 'wpopt'); ?></span>
+                            <span><?php _e('Site', 'wp-optimizer'); ?></span>
                             <strong><?php echo esc_html($this->format_component_link_label((string)$row['site_url'])); ?></strong>
                         </a>
                     <?php endif; ?>
                     <?php if (!empty($row['author_url'])): ?>
                         <a class="wpopt-perf-component-link" href="<?php echo esc_url((string)$row['author_url']); ?>" target="_blank" rel="noopener noreferrer">
-                            <span><?php _e('Author site', 'wpopt'); ?></span>
+                            <span><?php _e('Author site', 'wp-optimizer'); ?></span>
                             <strong><?php echo esc_html($this->format_component_link_label((string)$row['author_url'])); ?></strong>
                         </a>
                     <?php endif; ?>
                     <?php if (!empty($row['description'])): ?>
                         <div class="wpopt-perf-component-description">
-                            <span><?php _e('Description', 'wpopt'); ?></span>
+                            <span><?php _e('Description', 'wp-optimizer'); ?></span>
                             <p><?php echo esc_html((string)$row['description']); ?></p>
                         </div>
                     <?php endif; ?>
@@ -3877,24 +3877,24 @@ class Mod_Performance_Monitor extends Module
             </div>
             <div class="wpopt-perf-component-section wpopt-perf-component-section-workload">
                 <div class="wpopt-perf-component-section-head">
-                    <span><?php _e('Runtime footprint', 'wpopt'); ?></span>
-                    <strong><?php _e('Observed workload', 'wpopt'); ?></strong>
+                    <span><?php _e('Runtime footprint', 'wp-optimizer'); ?></span>
+                    <strong><?php _e('Observed workload', 'wp-optimizer'); ?></strong>
                 </div>
                 <div class="wpopt-perf-component-workload">
                     <div class="wpopt-perf-component-workload-item">
-                        <span><?php _e('Avg queries', 'wpopt'); ?></span>
+                        <span><?php _e('Avg queries', 'wp-optimizer'); ?></span>
                         <strong><?php echo esc_html($this->format_avg_count((float)$row['query_count'])); ?></strong>
                     </div>
                     <div class="wpopt-perf-component-workload-item">
-                        <span><?php _e('Avg callback calls', 'wpopt'); ?></span>
+                        <span><?php _e('Avg callback calls', 'wp-optimizer'); ?></span>
                         <strong><?php echo esc_html($this->format_avg_count((float)$row['callback_calls'])); ?></strong>
                     </div>
                     <div class="wpopt-perf-component-workload-item">
-                        <span><?php _e('Loaded PHP files', 'wpopt'); ?></span>
+                        <span><?php _e('Loaded PHP files', 'wp-optimizer'); ?></span>
                         <strong><?php echo number_format_i18n((int)$row['file_count']); ?></strong>
                     </div>
                     <div class="wpopt-perf-component-workload-item">
-                        <span><?php _e('PHP size on disk', 'wpopt'); ?></span>
+                        <span><?php _e('PHP size on disk', 'wp-optimizer'); ?></span>
                         <strong><?php echo esc_html(size_format((int)$row['file_bytes'])); ?></strong>
                     </div>
                 </div>
@@ -3937,13 +3937,13 @@ class Mod_Performance_Monitor extends Module
                                 </span>
                                 <span class="wpopt-perf-slow-bar-peak">
                                     <strong><?php echo esc_html($this->format_ms($row['max_ms'])); ?></strong>
-                                    <small><?php _e('Peak', 'wpopt'); ?></small>
+                                    <small><?php _e('Peak', 'wp-optimizer'); ?></small>
                                 </span>
                             </span>
                             <span class="wpopt-perf-slow-meter"><span data-wpopt-style-width="<?php echo esc_attr($width); ?>"></span></span>
                             <span class="wpopt-perf-slow-bar-stats">
-                                <span class="wpopt-perf-slow-chip"><b><?php echo number_format_i18n((int)$row['hits']); ?></b><?php echo esc_html(_n('sample', 'samples', (int)$row['hits'], 'wpopt')); ?></span>
-                                <span class="wpopt-perf-slow-chip"><b><?php echo esc_html($this->format_ms($row['avg_ms'])); ?></b><?php _e('Avg', 'wpopt'); ?></span>
+                                <span class="wpopt-perf-slow-chip"><b><?php echo number_format_i18n((int)$row['hits']); ?></b><?php echo esc_html(_n('sample', 'samples', (int)$row['hits'], 'wp-optimizer')); ?></span>
+                                <span class="wpopt-perf-slow-chip"><b><?php echo esc_html($this->format_ms($row['avg_ms'])); ?></b><?php _e('Avg', 'wp-optimizer'); ?></span>
                                 <span class="wpopt-perf-slow-chip"><b><?php echo esc_html($this->short_label((string)$row['request_method'], 8)); ?></b><?php echo esc_html($this->short_label((string)$row['request_label'], 22)); ?></span>
                             </span>
                         </span>
@@ -4010,33 +4010,33 @@ class Mod_Performance_Monitor extends Module
         ob_start();
         ?>
         <div class="wpopt-perf-slow-detail-head">
-            <span class="wpopt-perf-slow-detail-kicker"><?php _e('Selected Query', 'wpopt'); ?></span>
+            <span class="wpopt-perf-slow-detail-kicker"><?php _e('Selected Query', 'wp-optimizer'); ?></span>
             <h4><?php echo esc_html($this->short_sql_label((string)$row['sql_fingerprint'], 140)); ?></h4>
-            <p><?php echo esc_html(__('Inspect the selected captured SQL sample and its request context.', 'wpopt')); ?></p>
+            <p><?php echo esc_html(__('Inspect the selected captured SQL sample and its request context.', 'wp-optimizer')); ?></p>
         </div>
         <div class="wpopt-perf-slow-metrics">
-            <div><span><?php _e('Duration', 'wpopt'); ?></span><strong><?php echo esc_html($this->format_ms($row['max_ms'])); ?></strong></div>
-            <div><span><?php _e('Fingerprint', 'wpopt'); ?></span><strong><?php echo esc_html($this->short_label((string)$row['sql_signature'], 12)); ?></strong></div>
-            <div><span><?php _e('Captured', 'wpopt'); ?></span><strong><?php echo number_format_i18n((int)$row['hits']); ?></strong></div>
-            <div><span><?php _e('Observed', 'wpopt'); ?></span><strong><?php echo esc_html(!empty($row['observed_at']) ? mysql2date('d M Y H:i', $row['observed_at']) : __('Unavailable', 'wpopt')); ?></strong></div>
+            <div><span><?php _e('Duration', 'wp-optimizer'); ?></span><strong><?php echo esc_html($this->format_ms($row['max_ms'])); ?></strong></div>
+            <div><span><?php _e('Fingerprint', 'wp-optimizer'); ?></span><strong><?php echo esc_html($this->short_label((string)$row['sql_signature'], 12)); ?></strong></div>
+            <div><span><?php _e('Captured', 'wp-optimizer'); ?></span><strong><?php echo number_format_i18n((int)$row['hits']); ?></strong></div>
+            <div><span><?php _e('Observed', 'wp-optimizer'); ?></span><strong><?php echo esc_html(!empty($row['observed_at']) ? mysql2date('d M Y H:i', $row['observed_at']) : __('Unavailable', 'wp-optimizer')); ?></strong></div>
         </div>
         <div class="wpopt-perf-slow-meta">
             <div class="wpopt-perf-slow-section">
-                <strong><?php _e('Example request', 'wpopt'); ?></strong>
+                <strong><?php _e('Example request', 'wp-optimizer'); ?></strong>
                 <p><b><?php echo esc_html($this->humanize_type((string)$row['request_type'])); ?></b> | <code><?php echo esc_html((string)$row['request_label']); ?></code> | <?php echo esc_html((string)$row['request_method']); ?></p>
                 <p><code><?php echo esc_html((string)$row['request_uri']); ?></code></p>
             </div>
             <div class="wpopt-perf-slow-section">
-                <strong><?php _e('Query fingerprint', 'wpopt'); ?></strong>
+                <strong><?php _e('Query fingerprint', 'wp-optimizer'); ?></strong>
                 <pre><code><?php echo esc_html((string)$row['sql_fingerprint']); ?></code></pre>
             </div>
             <div class="wpopt-perf-slow-section">
-                <strong><?php _e('Captured SQL sample', 'wpopt'); ?></strong>
+                <strong><?php _e('Captured SQL sample', 'wp-optimizer'); ?></strong>
                 <pre><code><?php echo esc_html((string)$row['sample_query']); ?></code></pre>
             </div>
             <?php if (!empty($row['query_caller'])): ?>
                 <div class="wpopt-perf-slow-section">
-                    <strong><?php _e('Caller', 'wpopt'); ?></strong>
+                    <strong><?php _e('Caller', 'wp-optimizer'); ?></strong>
                     <pre><code><?php echo esc_html((string)$row['query_caller']); ?></code></pre>
                 </div>
             <?php endif; ?>
@@ -4062,22 +4062,22 @@ class Mod_Performance_Monitor extends Module
                     <div class="wpopt-perf-type-top">
                         <div>
                             <strong><?php echo esc_html($this->humanize_type($type)); ?></strong>
-                            <span><?php echo esc_html(sprintf(_n('%s hit', '%s hits', (int)$row['hits'], 'wpopt'), number_format_i18n((int)$row['hits']))); ?></span>
+                            <span><?php echo esc_html(sprintf(_n('%s hit', '%s hits', (int)$row['hits'], 'wp-optimizer'), number_format_i18n((int)$row['hits']))); ?></span>
                         </div>
                         <span class="wpopt-perf-type-accent" data-wpopt-style-color="<?php echo esc_attr($color); ?>"><?php echo esc_html('Avg ' . $this->format_ms($row['avg_ms'])); ?></span>
                     </div>
                     <?php echo $this->render_sparkline($labels, $values, $color); ?>
                     <div class="wpopt-perf-type-stats">
                         <div>
-                            <span><?php _e('Avg', 'wpopt'); ?></span>
+                            <span><?php _e('Avg', 'wp-optimizer'); ?></span>
                             <b><?php echo esc_html($this->format_ms($row['avg_ms'])); ?></b>
                         </div>
                         <div>
-                            <span><?php _e('Peak', 'wpopt'); ?></span>
+                            <span><?php _e('Peak', 'wp-optimizer'); ?></span>
                             <b><?php echo esc_html($this->format_ms($row['max_ms'])); ?></b>
                         </div>
                         <div>
-                            <span><?php _e('Slow', 'wpopt'); ?></span>
+                            <span><?php _e('Slow', 'wp-optimizer'); ?></span>
                             <b><?php echo number_format_i18n((int)$row['slow_hits']); ?></b>
                         </div>
                     </div>
@@ -4139,7 +4139,7 @@ class Mod_Performance_Monitor extends Module
 
         ob_start();
         ?>
-        <svg viewBox="0 0 <?php echo $width; ?> <?php echo $height; ?>" width="100%" height="48" role="img" aria-label="<?php esc_attr_e('Small response time chart', 'wpopt'); ?>">
+        <svg viewBox="0 0 <?php echo $width; ?> <?php echo $height; ?>" width="100%" height="48" role="img" aria-label="<?php esc_attr_e('Small response time chart', 'wp-optimizer'); ?>">
             <line x1="<?php echo $padding; ?>" y1="<?php echo $height - $padding; ?>" x2="<?php echo $width - $padding; ?>" y2="<?php echo $height - $padding; ?>" stroke="#e2e8f0" stroke-width="1"/>
             <polyline fill="none" stroke="<?php echo esc_attr($color); ?>" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" points="<?php echo esc_attr(implode(' ', $points)); ?>"></polyline>
             <circle cx="<?php echo esc_attr(explode(',', end($points))[0]); ?>" cy="<?php echo esc_attr(explode(',', end($points))[1]); ?>" r="3" fill="<?php echo esc_attr($color); ?>"></circle>
@@ -4241,5 +4241,3 @@ class Mod_Performance_Monitor extends Module
         return $this->short_label((string)$label, 48);
     }
 }
-
-return __NAMESPACE__;

@@ -10,6 +10,7 @@ namespace WPOptimizer\modules\supporters;
 use WPS\core\Disk;
 use WPS\core\Rewriter;
 use WPS\core\Settings;
+use WPS\core\Storage;
 
 require_once __DIR__ . '/staticcache_direct.class.php';
 
@@ -36,10 +37,24 @@ class StaticCache extends Cache_Dispatcher
     private string $bypass_reason = '';
     private bool $admin_request_context = false;
     private ?CacheRequestPolicy $request_policy = null;
+    private ?int $snapshot_expires_at = null;
+
+    /** Page and index publication are ordered before the rendered response leaves PHP. */
+    private static function snapshots(): Storage
+    {
+        static $storage;
+        return $storage ?? ($storage = new Storage('wpopt', true, false));
+    }
 
     protected static function get_cache_group(): string
     {
         return "cache/static";
+    }
+
+    /** Static page dependency rows share the static index namespace. */
+    protected static function get_index_namespace(): string
+    {
+        return 'static';
     }
 
     public static function get_static_cache_group(): string
@@ -71,9 +86,12 @@ class StaticCache extends Cache_Dispatcher
     {
         parent::flush($lifetime, $blog_id);
 
-        if (!$lifetime) {
-            StaticCacheRules::clear_all_entries();
-            StaticCacheDirectAccess::clear_index();
+        if ($lifetime) {
+            StaticCacheDirectAccess::clear_expired_index((int)$blog_id, is_numeric($lifetime) ? (int)$lifetime : (int)wps_timestr2seconds($lifetime));
+        }
+        else {
+            StaticCacheRules::clear_all_entries('static', (int)$blog_id);
+            StaticCacheDirectAccess::clear_index((int)$blog_id);
         }
     }
 
@@ -280,39 +298,81 @@ class StaticCache extends Cache_Dispatcher
             return;
         }
 
-        if ($data = parent::cache_get($this->cache_key)) {
-            $this->is_cached_content = true;
-            StaticCacheRules::record_hit($this->static_rule_id);
-            $this->record_static_direct_index();
+        if ($data = self::snapshots()->load($this->cache_key, self::get_cache_group(), false, 0, $this->snapshot_expires_at)) {
+            wps('wps')->services->get('html_output_buffer')->serve_cached_html();
+            // Complete delivery before WordPress shutdown and hit maintenance run.
+            register_shutdown_function([$this, 'persist_cached_hit']);
             $this->send_debug_header('HIT');
             echo $this->prepare_cached_output($data);
+            $this->finish_cached_response();
             exit();
         }
 
+        if (!empty($this->options['direct_access_enabled'])) {
+            StaticCacheDirectAccess::prune_request_index(
+                $this->static_request_path,
+                $this->get_static_direct_query_string(),
+                self::get_cache_group(),
+                $this->options
+            );
+        }
         StaticCacheRules::record_miss($this->static_rule_id);
+    }
+
+    /** Detach supported servers, or flush the cached body on other SAPIs. */
+    private function finish_cached_response(): void
+    {
+        ignore_user_abort(true);
+        if (function_exists('session_status') && session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
+        }
+        if (function_exists('fastcgi_finish_request')) {
+            fastcgi_finish_request();
+        }
+        elseif (function_exists('litespeed_finish_request')) {
+            litespeed_finish_request();
+        }
+        else {
+            // Other SAPIs can flush the body but cannot guarantee detachment.
+            while (ob_get_level() > 0 && ob_end_flush()) {
+            }
+            flush();
+        }
+    }
+
+    /** Persist exact hit statistics and repair the direct index during shutdown. */
+    public function persist_cached_hit(): void
+    {
+        StaticCacheRules::record_hit($this->static_rule_id);
+        $this->record_static_direct_index();
     }
 
     public function cache_buffer($buffer)
     {
-        if (!$this->is_cached_content && !$this->is_cacheable) {
+        if (!$this->is_cacheable) {
             $this->send_debug_header('BYPASS', $this->bypass_reason ?: 'not_cacheable');
             return $buffer;
         }
 
-        if (!$this->is_cached_content and $this->is_cacheable and $this->response_status_is_cacheable()) {
+        if ($this->response_status_is_cacheable()) {
             $payload = $this->create_cache_payload($buffer);
 
             if ($payload['body'] !== '' || $this->payload_has_location_header($payload)) {
-                parent::cache_set($this->cache_key, $payload);
-                $this->send_debug_header('STORE');
-                $this->record_static_direct_index();
-                StaticCacheRules::record_write($this->static_rule_id, $this->cache_key, $this->static_request_path, strlen($buffer));
+                if (self::snapshots()->set($payload, $this->cache_key, self::get_cache_group(), $this->lifetime, true)) {
+                    $this->snapshot_expires_at = time() + $this->lifetime;
+                    $this->send_debug_header('STORE');
+                    $this->record_static_direct_index();
+                    StaticCacheRules::record_write($this->static_rule_id, $this->cache_key, $this->static_request_path, strlen($buffer));
+                }
+                else {
+                    $this->send_debug_header('BYPASS', 'storage');
+                }
             }
             else {
                 $this->send_debug_header('BYPASS', 'empty_body');
             }
         }
-        elseif (!$this->is_cached_content && $this->is_cacheable) {
+        else {
             $this->send_debug_header('BYPASS', 'status_policy');
         }
 
@@ -326,7 +386,8 @@ class StaticCache extends Cache_Dispatcher
             $this->get_static_direct_query_string(),
             $this->cache_key,
             static::get_cache_group(),
-            $this->options
+            $this->options,
+            $this->snapshot_expires_at ?? 0
         );
     }
 
@@ -462,7 +523,7 @@ class StaticCache extends Cache_Dispatcher
         // reset cacheability to ensure if correctly set by parse_query action
         $this->is_cacheable = false;
 
-        ob_start([$this, "cache_buffer"]);
+        wps('wps')->services->get('html_output_buffer')->register('wpopt-static-cache', [$this, 'cache_buffer'], PHP_INT_MAX, true);
 
         if (is_admin() && !wp_doing_ajax()) {
             $this->admin_cache_handler();

@@ -30,7 +30,7 @@ class ActivityLog extends \WPS\core\List_Table
     public function __construct($args = array())
     {
         $this->modes = array(
-            'list' => __('List view', 'wpopt'),
+            'list' => __('List view', 'wp-optimizer'),
         );
 
         $this->settings = $args['settings'];
@@ -38,8 +38,8 @@ class ActivityLog extends \WPS\core\List_Table
 
         parent::__construct(
             array(
-                'singular' => __('activity', 'wpopt'),
-                'plural'   => __('activities', 'wpopt'),
+                'singular' => __('activity', 'wp-optimizer'),
+                'plural'   => __('activities', 'wp-optimizer'),
                 'ajax'     => false,
                 'screen'   => get_current_screen(),
             )
@@ -49,7 +49,7 @@ class ActivityLog extends \WPS\core\List_Table
             'per_page',
             array(
                 'default' => 50,
-                'label'   => __('Activities', 'wpopt'),
+                'label'   => __('Activities', 'wp-optimizer'),
                 'option'  => 'edit_wpopt_logs_per_page',
             )
         );
@@ -73,7 +73,7 @@ class ActivityLog extends \WPS\core\List_Table
         ?>
         <p class="search-box">
             <label class="screen-reader-text" for="<?php echo esc_attr($input_id); ?>"><?php echo esc_html($text); ?>:</label>
-            <input type="search" id="<?php echo esc_attr($input_id); ?>" name="s" value="<?php echo esc_attr($search_data); ?>" placeholder="<?php esc_attr_e('Search logs...', 'wpopt'); ?>"/>
+            <input type="search" id="<?php echo esc_attr($input_id); ?>" name="s" value="<?php echo esc_attr($search_data); ?>" placeholder="<?php esc_attr_e('Search logs...', 'wp-optimizer'); ?>"/>
             <?php submit_button($text, 'button', false, false, array('id' => 'search-submit')); ?>
         </p>
         <?php
@@ -96,11 +96,11 @@ class ActivityLog extends \WPS\core\List_Table
         }
 
         $date_options = array(
-            ''          => __('All Time', 'wpopt'),
-            'today'     => __('Today', 'wpopt'),
-            'yesterday' => __('Yesterday', 'wpopt'),
-            'week'      => __('This Week', 'wpopt'),
-            'month'     => __('This Month', 'wpopt'),
+            ''          => __('All Time', 'wp-optimizer'),
+            'today'     => __('Today', 'wp-optimizer'),
+            'yesterday' => __('Yesterday', 'wp-optimizer'),
+            'week'      => __('This Week', 'wp-optimizer'),
+            'month'     => __('This Month', 'wp-optimizer'),
         );
 
         echo '<select name="filter_date" id="hs-filter-date">';
@@ -118,14 +118,14 @@ class ActivityLog extends \WPS\core\List_Table
             }
 
             echo '<select name="filter_action" id="hs-filter-filter_action">';
-            printf('<option value="">%s</option>', esc_html__('All Actions', 'wpopt'));
+            printf('<option value="">%s</option>', esc_html__('All Actions', 'wp-optimizer'));
             foreach ($actions as $action) {
                 printf('<option value="%s"%s>%s</option>', esc_attr((string)$action), selected($_REQUEST['filter_action'], $action, false), esc_html($this->get_action_label($action)));
             }
             echo '</select>';
         }
 
-        submit_button(__('Filter', 'wpopt'), 'button', 'aal-filter', false, array('id' => 'activity-query-submit'));
+        submit_button(__('Filter', 'wp-optimizer'), 'button', 'aal-filter', false, array('id' => 'activity-query-submit'));
 
         $filters = array(
             'filter_date',
@@ -135,7 +135,7 @@ class ActivityLog extends \WPS\core\List_Table
 
         foreach ($filters as $filter) {
             if (!empty($_REQUEST[$filter])) {
-                echo '<a href="' . esc_url($this->get_filtered_link()) . '"><span class="dashicons dashicons-dismiss"></span>' . esc_html__('Reset Filters', 'wpopt') . '</a>';
+                echo '<a href="' . esc_url($this->get_filtered_link()) . '"><span class="dashicons dashicons-dismiss"></span>' . esc_html__('Reset Filters', 'wp-optimizer') . '</a>';
                 break;
             }
         }
@@ -156,19 +156,19 @@ class ActivityLog extends \WPS\core\List_Table
         ?>
         <div class="alignleft actions recordactions">
             <select name="export-format">
-                <option value=""><?php echo esc_attr__('Export File Format', 'wpopt'); ?></option>
+                <option value=""><?php echo esc_attr__('Export File Format', 'wp-optimizer'); ?></option>
                 <?php foreach ($actions as $action_key => $action_title) : ?>
                     <option value="<?php echo esc_attr($action_key); ?>"><?php echo esc_html($action_title); ?></option>
                 <?php endforeach; ?>
             </select>
         </div>
-        <?php echo RequestActions::get_action_button($this->action_hook, 'export', __('Export Data', 'wpopt'), 'wps wps-button wpopt-btn is-info'); ?>
+        <?php echo RequestActions::get_action_button($this->action_hook, 'export', __('Export Data', 'wp-optimizer'), 'wps wps-button wpopt-btn is-info'); ?>
         <?php
     }
 
     public function get_action_label($action): string
     {
-        return ucwords(str_replace('-', ' ', __($action, 'wpopt')));
+        return ucwords(str_replace('-', ' ', __($action, 'wp-optimizer')));
     }
 
     private function get_filtered_link($name = '', $value = ''): string
@@ -191,37 +191,6 @@ class ActivityLog extends \WPS\core\List_Table
         }
 
         return sanitize_text_field(wp_unslash((string)$search));
-    }
-
-    private function uses_unsafe_like_subquery_pattern(string $search): bool
-    {
-        return '' !== $search && 1 === preg_match('#^[(\s]*SELECT\s+#i', $search);
-    }
-
-    private function filter_items_by_search(array $items, string $search, array $fields): array
-    {
-        if ('' === $search) {
-            return $items;
-        }
-
-        return array_values(array_filter($items, static function ($item) use ($search, $fields) {
-            foreach ($fields as $field) {
-                $value = '';
-
-                if (is_array($item) && isset($item[$field])) {
-                    $value = (string)$item[$field];
-                }
-                elseif (is_object($item) && isset($item->$field)) {
-                    $value = (string)$item->$field;
-                }
-
-                if ('' !== $value && false !== stripos($value, $search)) {
-                    return true;
-                }
-            }
-
-            return false;
-        }));
     }
 
     private function render_filter_link(string $name, $value, string $label): string
@@ -343,7 +312,7 @@ class ActivityLog extends \WPS\core\List_Table
                 break;
 
             case 'time':
-                $return = sprintf('<strong>' . __('%s ago', 'wpopt') . '</strong>', human_time_diff($item->time, time()));
+                $return = sprintf('<strong>' . __('%s ago', 'wp-optimizer') . '</strong>', human_time_diff($item->time, time()));
 
                 $return .= '<br/><a href="' . esc_url($this->get_filtered_link('filter_date', wp_date('d/m/Y', $item->time))) . '">' . esc_html(date_i18n(get_option('date_format'), $item->time)) . '</a>';
 
@@ -411,7 +380,7 @@ class ActivityLog extends \WPS\core\List_Table
             }
         }
 
-        if ('' !== $search_term && !$this->uses_unsafe_like_subquery_pattern($search_term)) {
+        if ('' !== $search_term) {
             $query->where(
                 [
                     ['value' => $search_term, 'compare' => 'LIKE'],
@@ -430,22 +399,11 @@ class ActivityLog extends \WPS\core\List_Table
         // get requested order and other filters from _wp_http_referer
         parse_str(parse_url($_REQUEST['_wp_http_referer'] ?? '', PHP_URL_QUERY) ?: '', $request);
 
-        $search_term = $this->get_search_term($request);
-        $use_php_search_filter = $this->uses_unsafe_like_subquery_pattern($search_term);
-
         $query = $this->parse_query($request)->output(ARRAY_A);
 
         $items_per_page = $this->get_items_per_page('edit_wpopt_logs_per_page', 50);
 
         $offset = ($this->get_pagenum() - 1) * $items_per_page;
-
-        if ($use_php_search_filter) {
-            // Keep subquery-shaped input out of the shared query builder.
-            $items = $query->action('select')->columns('*')->query();
-            $items = $this->filter_items_by_search($items, $search_term, ['value', 'user_agent', 'request']);
-
-            return array_slice($items, $offset, $use_limit ? $items_per_page : null);
-        }
 
         if ($use_limit) {
             $query->limit($items_per_page);
@@ -457,24 +415,13 @@ class ActivityLog extends \WPS\core\List_Table
     public function prepare_items()
     {
         $query = $this->parse_query();
-        $search_term = $this->get_search_term($_REQUEST);
-        $use_php_search_filter = $this->uses_unsafe_like_subquery_pattern($search_term);
-
         $items_per_page = $this->get_items_per_page('edit_wpopt_logs_per_page', 50);
         $this->_column_headers = array($this->get_columns(), $this->get_hidden_columns(), $this->get_sortable_columns());
 
         $offset = ($this->get_pagenum() - 1) * $items_per_page;
 
-        if ($use_php_search_filter) {
-            $items = $query->action('select')->columns('*')->query();
-            $items = $this->filter_items_by_search($items, $search_term, ['value', 'user_agent', 'request']);
-            $total_items = count($items);
-            $this->items = array_slice($items, $offset, $items_per_page);
-        }
-        else {
-            $total_items = $query->action('select')->columns('COUNT(*)')->query(true);
-            $this->items = $query->limit($items_per_page)->offset($offset)->action('select')->columns('*')->recompile()->query();
-        }
+        $total_items = $query->action('select')->columns('COUNT(*)')->query(true);
+        $this->items = $query->limit($items_per_page)->offset($offset)->action('select')->columns('*')->recompile()->query();
 
         $this->set_pagination_args(array(
             'total_items' => $total_items,
@@ -486,13 +433,13 @@ class ActivityLog extends \WPS\core\List_Table
     public function get_columns()
     {
         return array(
-            'time'       => __('Time', 'wpopt'),
-            'user_id'    => __('User', 'wpopt'),
-            'ip'         => __('IP', 'wpopt'),
-            'meta'       => __('Meta', 'wpopt'),
-            'action'     => __('Action', 'wpopt'),
-            'user_agent' => __('User-Agent', 'wpopt'),
-            'request'    => __('Request', 'wpopt'),
+            'time'       => __('Time', 'wp-optimizer'),
+            'user_id'    => __('User', 'wp-optimizer'),
+            'ip'         => __('IP', 'wp-optimizer'),
+            'meta'       => __('Meta', 'wp-optimizer'),
+            'action'     => __('Action', 'wp-optimizer'),
+            'user_agent' => __('User-Agent', 'wp-optimizer'),
+            'request'    => __('Request', 'wp-optimizer'),
         );
     }
 
@@ -509,7 +456,7 @@ class ActivityLog extends \WPS\core\List_Table
 
     public function no_items()
     {
-        _e('No Logs found.', 'wpopt');
+        _e('No Logs found.', 'wp-optimizer');
     }
 
     private function get_hidden_columns(): array

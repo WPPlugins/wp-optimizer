@@ -16,13 +16,17 @@ use WPS\core\Settings;
 use WPS\core\UtilEnv;
 use WPS\modules\Module;
 
+use WPOptimizer\modules\supporters\CacheDropIn;
 use WPOptimizer\modules\supporters\DBCache;
 use WPOptimizer\modules\supporters\ObjectCache;
 use WPOptimizer\modules\supporters\QueryCache;
+use WPOptimizer\modules\supporters\QueryCacheTypes;
 use WPOptimizer\modules\supporters\StaticCache;
 use WPOptimizer\modules\supporters\StaticCacheDirectAccess;
 use WPOptimizer\modules\supporters\StaticCacheRules;
 use WPOptimizer\modules\supporters\WP_Htaccess;
+
+require_once __DIR__ . '/supporters/cache/querycache_types.class.php';
 
 class Mod_Cache extends Module
 {
@@ -30,7 +34,6 @@ class Mod_Cache extends Module
 
     public static string $storage_internal = 'cache';
 
-    public array $scopes = array('settings', 'autoload', 'ajax');
 
     protected string $context = 'wpopt';
 
@@ -54,33 +57,17 @@ class Mod_Cache extends Module
     private const CACHE_TRASH_CLEANUP_HOOK = 'WPOPT-CacheTrashCleanup';
     private const CACHE_TRASH_CLEANUP_BATCH_LIMIT = 300;
     private const CACHE_TRASH_CLEANUP_TIME_BUDGET = 2.0;
-    private const WP_QUERY_CACHE_TYPES = array(
-        'post',
-        'page',
-        'attachment',
-        'custom_post_type',
-        'taxonomy_query',
-        'meta_query',
-        'search_query',
-        'author_query',
-        'date_query',
-        'id_query',
-        'feed_query',
-    );
-    private const CACHE_LAYER_BOOLEAN_DEFAULTS = array(
+    private const COMMON_CACHE_BOOLEAN_DEFAULTS = array(
         'cache_include_rules_only'      => false,
         'cache_query_args'              => false,
         'auto_purge_content'            => true,
         'user_agent_exclusions_enabled' => false,
         'no_cache_cookies_enabled'      => true,
-        'disable_admin_cache'           => self::DEFAULT_LAYER_DISABLE_ADMIN_CACHE,
     );
-    private const STATIC_BOOLEAN_DEFAULTS = array(
-        'cache_include_rules_only'      => false,
-        'cache_query_args'              => false,
-        'auto_purge_content'            => true,
-        'user_agent_exclusions_enabled' => false,
-        'no_cache_cookies_enabled'      => true,
+    private const CACHE_LAYER_BOOLEAN_DEFAULTS = self::COMMON_CACHE_BOOLEAN_DEFAULTS + array(
+        'disable_admin_cache' => self::DEFAULT_LAYER_DISABLE_ADMIN_CACHE,
+    );
+    private const STATIC_BOOLEAN_DEFAULTS = self::COMMON_CACHE_BOOLEAN_DEFAULTS + array(
         'direct_access_enabled'         => false,
         'disable_admin_cache'           => self::DEFAULT_LAYER_DISABLE_ADMIN_CACHE,
     );
@@ -94,7 +81,8 @@ class Mod_Cache extends Module
         $this->load_dependencies();
 
         $static_options_changed = false;
-        $new_valid['static_pages'] = $this->validate_static_page_settings(
+        $new_valid['static_pages'] = $this->validate_cache_layer_settings(
+            'static_pages',
             (array)($new_valid['static_pages'] ?? array()),
             $input,
             (bool)$filtering,
@@ -150,7 +138,10 @@ class Mod_Cache extends Module
         }
 
         if ($can_manage_global_dropins && $this->activating('object_cache.active', $new_valid)) {
-            ObjectCache::activate($this->layer_admin_cache_disabled_from_settings($new_valid, 'object_cache'));
+            if (!ObjectCache::activate($this->layer_admin_cache_disabled_from_settings($new_valid, 'object_cache'))) {
+                $new_valid['object_cache']['active'] = false;
+                $this->report_dropin_install_failure(CacheDropIn::OBJECT_CACHE);
+            }
         }
 
         if ($can_manage_global_dropins && $this->deactivating('object_cache.active', $new_valid)) {
@@ -158,69 +149,21 @@ class Mod_Cache extends Module
         }
 
         if ($can_manage_global_dropins && ($this->activating('wp_db.active', $new_valid) || !empty($dynamic_options_changed['wp_db'])) && !empty($new_valid['wp_db']['active'])) {
-            DBCache::activate($this->layer_options_from_settings($new_valid, 'wp_db'));
+            if (!DBCache::activate($this->layer_options_from_settings($new_valid, 'wp_db'))) {
+                $new_valid['wp_db'] = (array)$this->option('wp_db', array());
+                $this->report_dropin_install_failure(CacheDropIn::DATABASE);
+            }
         }
 
         if ($can_manage_global_dropins && $wp_db_deactivating) {
-            Disk::delete(WP_CONTENT_DIR . DIRECTORY_SEPARATOR . "db.php");
+            CacheDropIn::remove(CacheDropIn::DATABASE);
             $this->flush_single_cache_layer('wp_db');
         }
 
         return $new_valid;
     }
 
-    private function validate_static_page_settings(array $static_settings, $input, bool $filtering, bool &$options_changed): array
-    {
-        $input = (array)$input;
-
-        if (!$this->static_input_exists($input, $filtering, 'active')) {
-            if ($this->static_configuration_form_submitted($input, $filtering) || !array_key_exists('active', $static_settings)) {
-                $static_settings['active'] = (bool)$this->option('static_pages.active', false);
-            }
-        }
-
-        $static_settings['rules'] = StaticCacheRules::normalize_rules($this->get_static_page_rules());
-
-        $current_lifespan = $this->normalize_static_lifespan($this->option('static_pages.lifespan', self::DEFAULT_STATIC_LIFESPAN), self::DEFAULT_STATIC_LIFESPAN);
-        $new_lifespan = $this->normalize_static_lifespan($this->read_static_input($input, $filtering, 'lifespan', $current_lifespan), self::DEFAULT_STATIC_LIFESPAN);
-        $static_settings['lifespan'] = $new_lifespan;
-        $options_changed = $this->static_input_changed($input, $filtering, 'lifespan', $current_lifespan, $new_lifespan) || $options_changed;
-
-        foreach (self::STATIC_BOOLEAN_DEFAULTS as $option_key => $default_value) {
-            $current_value = (bool)$this->option("static_pages.{$option_key}", $default_value);
-            $new_value = (bool)$this->read_static_input($input, $filtering, $option_key, $current_value);
-            $static_settings[$option_key] = $new_value;
-
-            if ($option_key !== 'auto_purge_content') {
-                $options_changed = $this->static_input_changed($input, $filtering, $option_key, $current_value, $new_value) || $options_changed;
-            }
-        }
-
-        $current_user_scope = $this->normalize_static_user_scope($this->option('static_pages.user_scope', self::DEFAULT_STATIC_USER_SCOPE));
-        $new_user_scope = $this->normalize_static_user_scope($this->read_static_input($input, $filtering, 'user_scope', $current_user_scope));
-        $static_settings['user_scope'] = $new_user_scope;
-        $options_changed = $this->static_input_changed($input, $filtering, 'user_scope', $current_user_scope, $new_user_scope) || $options_changed;
-
-        $current_user_agent_exclusions = $this->option('static_pages.user_agent_exclusions', $this->default_static_user_agent_exclusions());
-        $static_settings['user_agent_exclusions'] = $this->normalize_static_user_agent_exclusions(
-            $this->read_static_input($input, $filtering, 'user_agent_exclusions', $current_user_agent_exclusions)
-        );
-
-        $current_no_cache_cookies = $this->option('static_pages.no_cache_cookies', array());
-        $new_no_cache_cookies = $this->normalize_static_no_cache_cookies(
-            $this->read_static_input($input, $filtering, 'no_cache_cookies', $current_no_cache_cookies)
-        );
-        $static_settings['no_cache_cookies'] = $new_no_cache_cookies;
-        $options_changed = $this->static_input_changed($input, $filtering, 'no_cache_cookies', $this->normalize_static_no_cache_cookies($current_no_cache_cookies), $new_no_cache_cookies) || $options_changed;
-
-        $current_status_policy = $this->normalize_static_status_cache_policy($this->option('static_pages.status_cache_policy', $this->default_static_status_cache_policy()));
-        $new_status_policy = $this->normalize_static_status_cache_policy($this->read_static_input($input, $filtering, 'status_cache_policy', $current_status_policy));
-        $static_settings['status_cache_policy'] = $new_status_policy;
-        $options_changed = $this->static_input_changed($input, $filtering, 'status_cache_policy', $current_status_policy, $new_status_policy) || $options_changed;
-
-        return $static_settings;
-    }
-
+    /** Validate shared cache settings, retaining each layer's fields and invalidation policy. */
     private function validate_cache_layer_settings(string $layer, array $layer_settings, $input, bool $filtering, bool &$options_changed): array
     {
         $input = (array)$input;
@@ -235,16 +178,17 @@ class Mod_Cache extends Module
             }
         }
 
-        if ($this->cache_layer_supports_rules($layer)) {
-            $layer_settings['rules'] = StaticCacheRules::normalize_rules($this->get_cache_layer_rules($layer));
-            $layer_settings['rules_namespace'] = $layer;
+        $static = $layer === 'static_pages';
+        if ($static) {
+            $layer_settings['rules'] = StaticCacheRules::normalize_rules($this->get_static_page_rules());
         }
         else {
             unset($layer_settings['rules'], $layer_settings['rules_namespace'], $layer_settings['cache_include_rules_only']);
         }
 
-        $current_lifespan = $this->normalize_static_lifespan($this->option("{$layer}.lifespan", self::DEFAULT_DYNAMIC_LIFESPAN), self::DEFAULT_DYNAMIC_LIFESPAN);
-        $new_lifespan = $this->normalize_static_lifespan($this->read_layer_input($layer, $input, $filtering, 'lifespan', $current_lifespan), self::DEFAULT_DYNAMIC_LIFESPAN);
+        $default_lifespan = $static ? self::DEFAULT_STATIC_LIFESPAN : self::DEFAULT_DYNAMIC_LIFESPAN;
+        $current_lifespan = $this->normalize_static_lifespan($this->option("{$layer}.lifespan", $default_lifespan), $default_lifespan);
+        $new_lifespan = $this->normalize_static_lifespan($this->read_layer_input($layer, $input, $filtering, 'lifespan', $current_lifespan), $default_lifespan);
         $layer_settings['lifespan'] = $new_lifespan;
         $options_changed = $this->layer_input_changed($layer, $input, $filtering, 'lifespan', $current_lifespan, $new_lifespan) || $options_changed;
 
@@ -253,28 +197,40 @@ class Mod_Cache extends Module
             $new_value = (bool)$this->read_layer_input($layer, $input, $filtering, $option_key, $current_value);
             $layer_settings[$option_key] = $new_value;
 
-            if ($option_key !== 'auto_purge_content') {
+            if ($option_key !== 'auto_purge_content' || $layer === 'wp_query') {
                 $options_changed = $this->layer_input_changed($layer, $input, $filtering, $option_key, $current_value, $new_value) || $options_changed;
             }
         }
 
-        $current_user_agent_exclusions = $this->option("{$layer}.user_agent_exclusions", $this->default_static_user_agent_exclusions());
-        $new_user_agent_exclusions = $this->normalize_static_user_agent_exclusions(
-            $this->read_layer_input($layer, $input, $filtering, 'user_agent_exclusions', $current_user_agent_exclusions)
-        );
-        $layer_settings['user_agent_exclusions'] = $new_user_agent_exclusions;
-        $options_changed = $this->layer_input_changed($layer, $input, $filtering, 'user_agent_exclusions', $this->normalize_static_user_agent_exclusions($current_user_agent_exclusions), $new_user_agent_exclusions) || $options_changed;
+        if ($static) {
+            $current_user_scope = $this->normalize_static_user_scope($this->option('static_pages.user_scope', self::DEFAULT_STATIC_USER_SCOPE));
+            $new_user_scope = $this->normalize_static_user_scope($this->read_layer_input($layer, $input, $filtering, 'user_scope', $current_user_scope));
+            $layer_settings['user_scope'] = $new_user_scope;
+            $options_changed = $this->layer_input_changed($layer, $input, $filtering, 'user_scope', $current_user_scope, $new_user_scope) || $options_changed;
+        }
 
-        $current_no_cache_cookies = $this->option("{$layer}.no_cache_cookies", array());
-        $new_no_cache_cookies = $this->normalize_static_no_cache_cookies(
-            $this->read_layer_input($layer, $input, $filtering, 'no_cache_cookies', $current_no_cache_cookies)
-        );
-        $layer_settings['no_cache_cookies'] = $new_no_cache_cookies;
-        $options_changed = $this->layer_input_changed($layer, $input, $filtering, 'no_cache_cookies', $this->normalize_static_no_cache_cookies($current_no_cache_cookies), $new_no_cache_cookies) || $options_changed;
+        foreach (array('user_agent_exclusions' => $this->default_static_user_agent_exclusions(), 'no_cache_cookies' => array()) as $option_key => $default_value) {
+            $current_patterns = $this->option("{$layer}.{$option_key}", $default_value);
+            $new_patterns = $this->normalize_cache_patterns(
+                $this->read_layer_input($layer, $input, $filtering, $option_key, $current_patterns)
+            );
+            $layer_settings[$option_key] = $new_patterns;
+            if (!$static || $option_key !== 'user_agent_exclusions') {
+                $options_changed = $this->layer_input_changed($layer, $input, $filtering, $option_key,
+                    $this->normalize_cache_patterns($current_patterns), $new_patterns) || $options_changed;
+            }
+        }
+
+        if ($static) {
+            $current_status_policy = $this->normalize_static_status_cache_policy($this->option('static_pages.status_cache_policy', $this->default_static_status_cache_policy()));
+            $new_status_policy = $this->normalize_static_status_cache_policy($this->read_layer_input($layer, $input, $filtering, 'status_cache_policy', $current_status_policy));
+            $layer_settings['status_cache_policy'] = $new_status_policy;
+            $options_changed = $this->layer_input_changed($layer, $input, $filtering, 'status_cache_policy', $current_status_policy, $new_status_policy) || $options_changed;
+        }
 
         if ($layer === 'wp_query') {
-            $current_query_types = $this->normalize_wp_query_cache_types($this->option('wp_query.query_types', $this->default_wp_query_cache_types()));
-            $new_query_types = $this->normalize_wp_query_cache_types(
+            $current_query_types = QueryCacheTypes::normalize($this->option('wp_query.query_types', QueryCacheTypes::DEFAULT_TYPES));
+            $new_query_types = QueryCacheTypes::normalize(
                 $this->read_layer_input($layer, $input, $filtering, 'query_types', $current_query_types)
             );
             $layer_settings['query_types'] = $new_query_types;
@@ -293,21 +249,7 @@ class Mod_Cache extends Module
         return $layer_settings;
     }
 
-    private function read_static_input(array $input, bool $filtering, string $option_key, $current_value)
-    {
-        if (isset($input['static_pages']) && is_array($input['static_pages']) && array_key_exists($option_key, $input['static_pages'])) {
-            return $input['static_pages'][$option_key];
-        }
-
-        $flat_key = "static_pages.{$option_key}";
-
-        if ($filtering) {
-            return Settings::get_option($input, $flat_key, $current_value);
-        }
-
-        return array_key_exists($flat_key, $input) ? $input[$flat_key] : $current_value;
-    }
-
+    /** Read nested or flat layer input, preserving submitted-value precedence. */
     private function read_layer_input(string $layer, array $input, bool $filtering, string $option_key, $current_value)
     {
         if (isset($input[$layer]) && is_array($input[$layer]) && array_key_exists($option_key, $input[$layer])) {
@@ -323,15 +265,7 @@ class Mod_Cache extends Module
         return array_key_exists($flat_key, $input) ? $input[$flat_key] : $current_value;
     }
 
-    private function static_input_changed(array $input, bool $filtering, string $option_key, $current_value, $new_value): bool
-    {
-        if ($filtering || !$this->static_input_exists($input, $filtering, $option_key)) {
-            return false;
-        }
-
-        return $current_value !== $new_value;
-    }
-
+    /** Only submitted, non-filtered input can trigger cache invalidation. */
     private function layer_input_changed(string $layer, array $input, bool $filtering, string $option_key, $current_value, $new_value): bool
     {
         if ($filtering || !$this->layer_input_exists($layer, $input, $filtering, $option_key)) {
@@ -341,21 +275,7 @@ class Mod_Cache extends Module
         return $current_value !== $new_value;
     }
 
-    private function static_input_exists(array $input, bool $filtering, string $option_key): bool
-    {
-        if (isset($input['static_pages']) && is_array($input['static_pages']) && array_key_exists($option_key, $input['static_pages'])) {
-            return true;
-        }
-
-        $flat_key = "static_pages.{$option_key}";
-
-        if (array_key_exists($flat_key, $input)) {
-            return true;
-        }
-
-        return $filtering && Settings::get_option($input, $flat_key, null) !== null;
-    }
-
+    /** Recognize explicit null values in either supported input representation. */
     private function layer_input_exists(string $layer, array $input, bool $filtering, string $option_key): bool
     {
         if (isset($input[$layer]) && is_array($input[$layer]) && array_key_exists($option_key, $input[$layer])) {
@@ -369,36 +289,6 @@ class Mod_Cache extends Module
         }
 
         return $filtering && Settings::get_option($input, $flat_key, null) !== null;
-    }
-
-    private function static_configuration_form_submitted(array $input, bool $filtering): bool
-    {
-        if ($filtering) {
-            return false;
-        }
-
-        $configuration_keys = array(
-            'lifespan',
-            'cache_include_rules_only',
-            'cache_query_args',
-            'auto_purge_content',
-            'disable_admin_cache',
-            'direct_access_enabled',
-            'user_agent_exclusions_enabled',
-            'user_agent_exclusions',
-            'no_cache_cookies_enabled',
-            'no_cache_cookies',
-            'status_cache_policy',
-            'user_scope',
-        );
-
-        foreach ($configuration_keys as $option_key) {
-            if ($this->static_input_exists($input, false, $option_key)) {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     private function cache_layer_configuration_form_submitted(string $layer, array $input, bool $filtering): bool
@@ -431,6 +321,9 @@ class Mod_Cache extends Module
 
         if ($this->cache_layer_supports_rules($layer)) {
             $keys[] = 'cache_include_rules_only';
+            $keys[] = 'direct_access_enabled';
+            $keys[] = 'status_cache_policy';
+            $keys[] = 'user_scope';
         }
 
         if ($layer === 'wp_db') {
@@ -450,11 +343,13 @@ class Mod_Cache extends Module
 
     private function cache_layer_boolean_defaults(string $layer): array
     {
+        if ($layer === 'static_pages') {
+            return self::STATIC_BOOLEAN_DEFAULTS;
+        }
+
         $defaults = self::CACHE_LAYER_BOOLEAN_DEFAULTS;
 
-        if (!$this->cache_layer_supports_rules($layer)) {
-            unset($defaults['cache_include_rules_only']);
-        }
+        unset($defaults['cache_include_rules_only']);
 
         if ($layer === 'wp_db') {
             unset($defaults['disable_admin_cache']);
@@ -466,6 +361,13 @@ class Mod_Cache extends Module
     private function can_manage_global_dropins(): bool
     {
         return !is_multisite() || current_user_can('manage_network_options');
+    }
+
+    private function report_dropin_install_failure(string $name): void
+    {
+        $message = sprintf(__('Could not install the %s cache drop-in. Check for an existing drop-in and verify that the content directory is writable.', 'wp-optimizer'), $name);
+        $this->add_notices('error', $message);
+        error_log($message);
     }
 
     private function protect_global_dropin_settings(array $settings): array
@@ -495,7 +397,7 @@ class Mod_Cache extends Module
         $response = $this->toggle_static_direct_access_rules(StaticCacheDirectAccess::has_enabled_sites(), $static_settings);
         if ($this->can_manage_global_dropins()) {
             ObjectCache::deactivate();
-            Disk::delete(WP_CONTENT_DIR . DIRECTORY_SEPARATOR . "db.php");
+            $response = CacheDropIn::remove(CacheDropIn::DATABASE) && $response;
             $this->flush_single_cache_layer('wp_db');
         }
         $this->deactivate_static_cache_layer();
@@ -522,11 +424,17 @@ class Mod_Cache extends Module
         }
 
         if ($this->can_manage_global_dropins() && Settings::get_option($settings, 'object_cache.active')) {
-            ObjectCache::activate($this->layer_admin_cache_disabled_from_settings($settings, 'object_cache'));
+            if (!ObjectCache::activate($this->layer_admin_cache_disabled_from_settings($settings, 'object_cache'))) {
+                $this->report_dropin_install_failure(CacheDropIn::OBJECT_CACHE);
+                $response = false;
+            }
         }
 
         if ($this->can_manage_global_dropins() && Settings::get_option($settings, 'wp_db.active')) {
-            DBCache::activate($this->layer_options_from_settings($settings, 'wp_db'));
+            if (!DBCache::activate($this->layer_options_from_settings($settings, 'wp_db'))) {
+                $this->report_dropin_install_failure(CacheDropIn::DATABASE);
+                $response = false;
+            }
         }
 
         $this->schedule_expired_cache_cleanup($settings);
@@ -540,38 +448,41 @@ class Mod_Cache extends Module
             return;
         }
 
-        $this->require_cache_supporter('cache/cache_dispatcher.class.php');
-
-        $this->require_cache_supporter('cache/staticcache_rules.class.php');
-        $this->require_cache_supporter('cache/cache_request_policy.class.php');
-        $this->require_cache_supporter('cache/staticcache_direct.class.php');
-        $this->require_cache_supporter('cache/dbcache.class.php');
-        $this->require_cache_supporter('cache/querycache.class.php');
-        $this->require_cache_supporter('cache/staticcache_runtime.class.php');
-        $this->require_cache_supporter('cache/objectcache.class.php');
+        require_once WPOPT_SUPPORTERS . 'cache/staticcache.class.php';
+        require_once WPOPT_SUPPORTERS . 'cache/dbcache.class.php';
+        require_once WPOPT_SUPPORTERS . 'cache/querycache.class.php';
+        require_once WPOPT_SUPPORTERS . 'cache/objectcache.class.php';
         require_once WPOPT_SUPPORTERS . 'optisec/localConf.php';
 
         $this->dependencies_loaded = true;
     }
 
-    private function require_cache_supporter(string $relative_path): void
-    {
-        $path = WPOPT_SUPPORTERS . $relative_path;
-
-        if (function_exists('opcache_invalidate') && is_file($path)) {
-            @opcache_invalidate($path, true);
-        }
-
-        require_once $path;
-    }
-
     public function flush_cache_blog($blog_id): void
     {
+        $blog_id = absint($blog_id);
+        if (!$blog_id) {
+            return;
+        }
+
         $this->load_dependencies();
 
-        $this->flush_single_cache_layer('wp_db', absint($blog_id));
-        $this->flush_single_cache_layer('static_pages', absint($blog_id));
-        $this->flush_single_cache_layer('wp_query', absint($blog_id));
+        $this->flush_single_cache_layer('wp_db', $blog_id);
+        $this->flush_single_cache_layer('static_pages', $blog_id);
+        $this->flush_single_cache_layer('wp_query', $blog_id);
+    }
+
+    /** Flush each site in the network identified by WordPress's network-cache hook. */
+    public function flush_cache_network($network_id): void
+    {
+        $network_id = absint($network_id);
+        if (!$network_id) {
+            return;
+        }
+
+        $site_ids = get_sites(array('network_id' => $network_id, 'fields' => 'ids', 'number' => 0));
+        foreach ($site_ids as $site_id) {
+            $this->flush_cache_blog($site_id);
+        }
     }
 
     public function flush_handler($arg = null): void
@@ -579,74 +490,35 @@ class Mod_Cache extends Module
         $this->flush_cache();
     }
 
-    public function purge_query_cache_for_post_id($post_id = 0): void
+    public function purge_query_cache_for_post_id($post_id = 0, ?\WP_Post $post = null): void
     {
-        if (!$this->wp_query_auto_purge_is_enabled()) {
+        $post_id = absint($post_id);
+        if (!$this->wp_query_auto_purge_is_enabled() || !$post_id) {
             return;
         }
 
-        $criteria = $this->get_query_cache_post_criteria(absint($post_id));
-
-        if (!empty($criteria)) {
-            QueryCache::clear_by_dependencies($criteria);
+        $post = $post ?? get_post($post_id);
+        if ($post instanceof \WP_Post) {
+            QueryCache::invalidate_post($post);
+        }
+        else {
+            QueryCache::invalidate_scopes(array('all'));
         }
     }
 
-    public function purge_query_cache_for_comment($comment_id = 0): void
+    /** The regular post-cache hook covers the new type. Invalidate the old type as well. */
+    public function purge_query_cache_for_post_type_change(int $post_id, \WP_Post $after, \WP_Post $before): void
     {
-        if (!$this->wp_query_auto_purge_is_enabled()) {
-            return;
-        }
-
-        $post_ids = array();
-
-        foreach ((array)$comment_id as $single_comment_id) {
-            $comment = get_comment($single_comment_id);
-
-            if ($comment && !empty($comment->comment_post_ID)) {
-                $post_ids[] = (string)absint($comment->comment_post_ID);
-            }
-        }
-
-        if (!empty($post_ids)) {
-            QueryCache::clear_by_dependencies(array(
-                'post_ids' => $post_ids,
-            ));
+        if ($before->post_type !== $after->post_type && $this->wp_query_auto_purge_is_enabled()) {
+            QueryCache::invalidate_post_type($before->post_type);
         }
     }
 
-    public function purge_query_cache_for_terms($ids = array(), $taxonomy = ''): void
+    public function purge_query_cache_for_comments(): void
     {
-        if (!$this->wp_query_auto_purge_is_enabled()) {
-            return;
-        }
-
-        $term_ids = array_map('absint', (array)$ids);
-        $criteria = array(
-            'terms' => $term_ids,
-        );
-
-        if (is_string($taxonomy) && $taxonomy !== '') {
-            $criteria['taxonomies'] = array($taxonomy);
-        }
-
-        QueryCache::clear_by_dependencies($criteria);
-    }
-
-    public function purge_query_cache_for_object_terms($object_ids = array()): void
-    {
-        if (!$this->wp_query_auto_purge_is_enabled()) {
-            return;
-        }
-
-        $criteria = array();
-
-        foreach ((array)$object_ids as $object_id) {
-            $criteria = $this->merge_query_cache_criteria($criteria, $this->get_query_cache_post_criteria(absint($object_id)));
-        }
-
-        if (!empty($criteria)) {
-            QueryCache::clear_by_dependencies($criteria);
+        // Native comment-count changes already clean the affected post cache.
+        if ($this->wp_query_auto_purge_is_enabled()) {
+            QueryCache::invalidate_scopes(array('comments'));
         }
     }
 
@@ -656,25 +528,15 @@ class Mod_Cache extends Module
             return;
         }
 
-        QueryCache::clear_by_dependencies(array(
-            'taxonomies' => array($taxonomy),
-        ));
+        QueryCache::invalidate_scopes(array('terms'));
     }
 
     public function purge_query_cache_for_user($user = 0): void
     {
-        if (!$this->wp_query_auto_purge_is_enabled()) {
-            return;
+        $user_id = is_object($user) ? absint($user->ID ?? 0) : absint($user);
+        if ($this->wp_query_auto_purge_is_enabled() && $user_id) {
+            QueryCache::invalidate_scopes(array('users'));
         }
-
-        $user_id = is_object($user) && isset($user->ID) ? absint($user->ID) : absint($user);
-        if (!$user_id) {
-            return;
-        }
-
-        QueryCache::clear_by_dependencies(array(
-            'authors' => array((string)$user_id),
-        ));
     }
 
     private function flush_cache($just_expired = false): void
@@ -748,8 +610,8 @@ class Mod_Cache extends Module
             $response = $this->handle_cache_action((string)$action, $_POST);
             $notice_status = $response ? 'success' : 'warning';
             $notice_message = $response
-                ? __('Action was correctly executed', $this->context)
-                : __('Action execution failed', $this->context);
+                ? __('Action was correctly executed', 'wp-optimizer')
+                : __('Action execution failed', 'wp-optimizer');
 
             $this->add_notices($notice_status, $notice_message);
 
@@ -775,11 +637,11 @@ class Mod_Cache extends Module
     public function ajax_handler($args = array()): void
     {
         if (!current_user_can('manage_options')) {
-            Ajax::response(array('text' => __('You are not allowed to perform this action.', 'wpopt')), 'error');
+            Ajax::response(array('text' => __('You are not allowed to perform this action.', 'wp-optimizer')), 'error');
         }
 
         if (empty($args['nonce']) || !UtilEnv::verify_nonce("{$this->context}-ajax-nonce", (string)$args['nonce'])) {
-            Ajax::response(array('text' => __('Invalid request.', 'wpopt')), 'error');
+            Ajax::response(array('text' => __('Invalid request.', 'wp-optimizer')), 'error');
         }
 
         $this->load_dependencies();
@@ -793,8 +655,8 @@ class Mod_Cache extends Module
 
         Ajax::response(array(
             'text' => $response
-                ? __('Action was correctly executed', $this->context)
-                : __('Action execution failed', $this->context),
+                ? __('Action was correctly executed', 'wp-optimizer')
+                : __('Action execution failed', 'wp-optimizer'),
             'html' => $this->render_cache_rules_section($action_layer),
         ), $notice_status);
     }
@@ -915,7 +777,7 @@ class Mod_Cache extends Module
 
         $layers = [
             'wp_query' => [
-                'label' => __('WP_Query Cache', 'wpopt'),
+                'label' => __('WP_Query Cache', 'wp-optimizer'),
                 'active' => (bool)$this->option('wp_query.active'),
                 'storage_group' => QueryCache::get_storage_cache_group(),
                 'size' => static function (): int {
@@ -929,7 +791,7 @@ class Mod_Cache extends Module
                 },
             ],
             'wp_db' => [
-                'label' => __('Database Query Cache', 'wpopt'),
+                'label' => __('Database Query Cache', 'wp-optimizer'),
                 'active' => (bool)$this->option('wp_db.active'),
                 'storage_group' => DBCache::get_storage_cache_group(),
                 'size' => static function (): int {
@@ -943,7 +805,7 @@ class Mod_Cache extends Module
                 },
             ],
             'object_cache' => [
-                'label' => __('Object Cache', 'wpopt'),
+                'label' => __('Object Cache', 'wp-optimizer'),
                 'active' => (bool)$this->option('object_cache.active'),
                 'storage_group' => '',
                 'size' => null,
@@ -953,7 +815,7 @@ class Mod_Cache extends Module
                 },
             ],
             'static_pages' => [
-                'label' => __('Static Pages Cache', 'wpopt'),
+                'label' => __('Static Pages Cache', 'wp-optimizer'),
                 'active' => (bool)$this->option('static_pages.active'),
                 'storage_group' => StaticCache::get_storage_cache_group(),
                 'size' => static function (): int {
@@ -1133,14 +995,14 @@ class Mod_Cache extends Module
     {
         switch ($layer) {
             case 'wp_query':
-                return __('WP_Query Cache', 'wpopt');
+                return __('WP_Query Cache', 'wp-optimizer');
             case 'wp_db':
-                return __('Database Query Cache', 'wpopt');
+                return __('Database Query Cache', 'wp-optimizer');
             case 'static_pages':
-                return __('Static Pages Cache', 'wpopt');
+                return __('Static Pages Cache', 'wp-optimizer');
         }
 
-        return __('Cache', 'wpopt');
+        return __('Cache', 'wp-optimizer');
     }
 
     private function cache_layer_rules_namespace(string $layer): string
@@ -1166,14 +1028,15 @@ class Mod_Cache extends Module
     private function flush_single_cache_layer(string $layer, int $blog_id = 0): void
     {
         if ($layer === 'wp_query') {
+            QueryCache::invalidate_scopes(array('all'), $blog_id);
             $this->flush_cache_storage_group(QueryCache::get_storage_cache_group(), $blog_id);
-            StaticCacheRules::clear_all_entries('wp_query');
             return;
         }
 
         if ($layer === 'wp_db') {
+            DBCache::invalidate($blog_id);
             $this->flush_cache_storage_group(DBCache::get_storage_cache_group(), $blog_id);
-            StaticCacheRules::clear_all_entries('wp_db');
+            StaticCacheRules::clear_all_entries('wp_db', $blog_id);
             return;
         }
 
@@ -1182,13 +1045,12 @@ class Mod_Cache extends Module
 
     private function flush_static_cache_layer(int $blog_id = 0): void
     {
+        require_once WPOPT_SUPPORTERS . 'cache/staticcache.class.php';
         $this->flush_cache_storage_group(StaticCache::get_storage_cache_group(), $blog_id);
 
-        if ($blog_id === 0) {
-            $this->flush_static_direct_index();
-        }
+        StaticCacheDirectAccess::clear_index($blog_id);
 
-        StaticCacheRules::clear_all_entries();
+        StaticCacheRules::clear_all_entries('static', $blog_id);
     }
 
     private function deactivate_static_cache_layer(): void
@@ -1214,29 +1076,12 @@ class Mod_Cache extends Module
         }
 
         $storage = wps('wpopt')->storage;
-        if (!method_exists($storage, 'get_path')) {
+        if (!is_dir($storage->get_path($storage_group, '', $blog_id))) {
             return;
         }
-
-        $path = $storage->get_path($storage_group, '', $blog_id);
-        $this->detach_cache_storage_path($path, $storage_group, $blog_id);
-    }
-
-    private function detach_cache_storage_path(string $path, string $storage_group, int $blog_id = 0): bool
-    {
-        $source = realpath($path);
-        if (!$source || !is_dir($source)) {
-            return true;
-        }
-
-        $storage_root = realpath(WPOPT_STORAGE);
-        if (!$storage_root || !$this->path_is_inside($source, $storage_root)) {
-            return false;
-        }
-
         $trash_root = $this->cache_trash_root();
         if (!Disk::make_path($trash_root, true)) {
-            return false;
+            return;
         }
 
         $trash_name = sanitize_file_name(str_replace(array('/', '\\'), '-', trim($storage_group, '/\\')));
@@ -1246,12 +1091,9 @@ class Mod_Cache extends Module
 
         $destination = trailingslashit($trash_root) . $trash_name . '-' . gmdate('YmdHis') . '-' . wp_generate_password(8, false, false);
 
-        if (@rename($source, $destination)) {
+        if ($storage->detach($storage_group, $destination, $blog_id)) {
             $this->schedule_cache_trash_cleanup(10);
-            return true;
         }
-
-        return false;
     }
 
     private function cache_trash_root(): string
@@ -1367,17 +1209,8 @@ class Mod_Cache extends Module
         return self::DEFAULT_STATIC_USER_SCOPE;
     }
 
-    private function normalize_static_user_agent_exclusions($patterns): array
-    {
-        return $this->normalize_static_pattern_list($patterns);
-    }
-
-    private function normalize_static_no_cache_cookies($patterns): array
-    {
-        return $this->normalize_static_pattern_list($patterns);
-    }
-
-    private function normalize_static_pattern_list($patterns): array
+    /** Normalize the literal/regex lists shared by cache settings and runtime options. */
+    private function normalize_cache_patterns($patterns): array
     {
         if (is_string($patterns)) {
             $patterns = preg_split("#[\r\n]+#", $patterns);
@@ -1429,10 +1262,10 @@ class Mod_Cache extends Module
     private function get_static_status_cache_policy_options(): array
     {
         return array(
-            '2xx' => __('2xx Success', 'wpopt'),
-            '3xx' => __('3xx Redirects', 'wpopt'),
-            '4xx' => __('4xx Client errors', 'wpopt'),
-            '5xx' => __('5xx Server errors', 'wpopt'),
+            '2xx' => __('2xx Success', 'wp-optimizer'),
+            '3xx' => __('3xx Redirects', 'wp-optimizer'),
+            '4xx' => __('4xx Client errors', 'wp-optimizer'),
+            '5xx' => __('5xx Server errors', 'wp-optimizer'),
         );
     }
 
@@ -1459,53 +1292,21 @@ class Mod_Cache extends Module
         return array_values(array_unique($normalized));
     }
 
-    private function default_wp_query_cache_types(): array
-    {
-        return self::WP_QUERY_CACHE_TYPES;
-    }
-
     private function get_wp_query_cache_type_options(): array
     {
         return array(
-            'post'             => __('Post queries', 'wpopt'),
-            'page'             => __('Page queries', 'wpopt'),
-            'attachment'       => __('Attachment queries', 'wpopt'),
-            'custom_post_type' => __('Custom post type queries', 'wpopt'),
-            'taxonomy_query'   => __('Taxonomy queries', 'wpopt'),
-            'meta_query'       => __('Meta queries', 'wpopt'),
-            'search_query'     => __('Search queries', 'wpopt'),
-            'author_query'     => __('Author queries', 'wpopt'),
-            'date_query'       => __('Date queries', 'wpopt'),
-            'id_query'         => __('Specific ID/name queries', 'wpopt'),
-            'feed_query'       => __('Feed queries', 'wpopt'),
+            'post'             => __('Post queries', 'wp-optimizer'),
+            'page'             => __('Page queries', 'wp-optimizer'),
+            'attachment'       => __('Attachment queries', 'wp-optimizer'),
+            'custom_post_type' => __('Custom post type queries', 'wp-optimizer'),
+            'taxonomy_query'   => __('Taxonomy queries', 'wp-optimizer'),
+            'meta_query'       => __('Meta queries', 'wp-optimizer'),
+            'search_query'     => __('Search queries', 'wp-optimizer'),
+            'author_query'     => __('Author queries', 'wp-optimizer'),
+            'date_query'       => __('Date queries', 'wp-optimizer'),
+            'id_query'         => __('Specific ID/name queries', 'wp-optimizer'),
+            'feed_query'       => __('Feed queries', 'wp-optimizer'),
         );
-    }
-
-    private function normalize_wp_query_cache_types($types): array
-    {
-        if (is_string($types)) {
-            $types = $types === '' ? array() : preg_split("#[\s,]+#", $types);
-        }
-
-        if (!is_array($types)) {
-            return $this->default_wp_query_cache_types();
-        }
-
-        $normalized = array();
-
-        foreach ($types as $type) {
-            $type = sanitize_key((string)$type);
-
-            if (in_array($type, self::WP_QUERY_CACHE_TYPES, true)) {
-                $normalized[] = $type;
-            }
-        }
-
-        if (empty($normalized) && !empty(array_filter($types))) {
-            return $this->default_wp_query_cache_types();
-        }
-
-        return array_values(array_unique($normalized));
     }
 
     private function default_db_cache_tables(): array
@@ -1619,7 +1420,7 @@ class Mod_Cache extends Module
         if (empty($static_options['active'])) {
             $this->deactivate_static_direct_access_fast();
             $this->toggle_static_direct_access_rules(StaticCacheDirectAccess::has_enabled_sites(), $static_options);
-            $this->add_notices('warning', __('Static cache direct access is saved but inactive until static page cache is enabled.', 'wpopt'));
+            $this->add_notices('warning', __('Static cache direct access is saved but inactive until static page cache is enabled.', 'wp-optimizer'));
 
             return true;
         }
@@ -1628,7 +1429,7 @@ class Mod_Cache extends Module
             return true;
         }
 
-        $this->add_notices('warning', __('Static cache direct access is saved, but server rules or runtime files could not be updated. Check server rules file and cache directory permissions.', 'wpopt'));
+        $this->add_notices('warning', __('Static cache direct access is saved, but server rules or runtime files could not be updated. Check server rules file and cache directory permissions.', 'wp-optimizer'));
 
         return true;
     }
@@ -1664,24 +1465,24 @@ class Mod_Cache extends Module
             && $server_rule_exists;
 
         if (empty($static_options['active'])) {
-            $message = __('Saved, but static page cache is disabled.', 'wpopt');
+            $message = __('Saved, but static page cache is disabled.', 'wp-optimizer');
         }
         elseif (empty($runtime_status['supported'])) {
-            $message = __('Saved, but the WordPress root or cache directory is not writable.', 'wpopt');
+            $message = __('Saved, but the WordPress root or cache directory is not writable.', 'wp-optimizer');
         }
         elseif (empty($runtime_status['config_enabled']) || empty($runtime_status['bootstrap_exists'])) {
-            $message = __('Saved, but the direct access runtime files are not installed yet.', 'wpopt');
+            $message = __('Saved, but the direct access runtime files are not installed yet.', 'wp-optimizer');
         }
         elseif (!$server_rule_exists) {
             $message = sprintf(
-                __('Runtime ready, but the server rule is missing in %s.', 'wpopt'),
+                __('Runtime ready, but the server rule is missing in %s.', 'wp-optimizer'),
                 $rules_path !== '' ? basename($rules_path) : WP_Htaccess::get_rules_file_name()
             );
         }
         else {
             $message = empty($static_options['disable_admin_cache']) && in_array(Settings::get_option($static_options, 'user_scope', self::DEFAULT_STATIC_USER_SCOPE), array('both', 'logged_in'), true)
-                ? __('Installed: eligible anonymous and logged-in cache hits bypass WordPress.', 'wpopt')
-                : __('Installed: eligible anonymous cache hits bypass WordPress.', 'wpopt');
+                ? __('Installed: eligible anonymous and logged-in cache hits bypass WordPress.', 'wp-optimizer')
+                : __('Installed: eligible anonymous cache hits bypass WordPress.', 'wp-optimizer');
         }
 
         return array(
@@ -1702,8 +1503,10 @@ class Mod_Cache extends Module
             return;
         }
 
-        $this->load_dependencies();
-        StaticCacheDirectAccess::register_multisite_hooks();
+        if (is_multisite()) {
+            require_once WPOPT_SUPPORTERS . 'cache/staticcache_direct.class.php';
+            StaticCacheDirectAccess::register_multisite_hooks();
+        }
 
         $this->cache_flush_hooks();
 
@@ -1747,11 +1550,11 @@ class Mod_Cache extends Module
                 self::CACHE_LAYER_BOOLEAN_DEFAULTS,
                 $options
             );
-            $options['user_agent_exclusions'] = $this->normalize_static_user_agent_exclusions($options['user_agent_exclusions'] ?? $this->default_static_user_agent_exclusions());
-            $options['no_cache_cookies'] = $this->normalize_static_no_cache_cookies($options['no_cache_cookies'] ?? array());
+            $options['user_agent_exclusions'] = $this->normalize_cache_patterns($options['user_agent_exclusions'] ?? $this->default_static_user_agent_exclusions());
+            $options['no_cache_cookies'] = $this->normalize_cache_patterns($options['no_cache_cookies'] ?? array());
 
             if ($layer === 'wp_query') {
-                $options['query_types'] = $this->normalize_wp_query_cache_types($options['query_types'] ?? $this->default_wp_query_cache_types());
+                $options['query_types'] = QueryCacheTypes::normalize($options['query_types'] ?? QueryCacheTypes::DEFAULT_TYPES);
             }
 
             if ($layer === 'wp_db') {
@@ -1761,11 +1564,12 @@ class Mod_Cache extends Module
 
         if ($this->cache_layer_supports_rules($layer)) {
             $options['rules'] = StaticCacheRules::normalize_rules((array)($options['rules'] ?? $this->get_cache_layer_rules($layer)));
-            $options['rules_namespace'] = $this->cache_layer_rules_namespace($layer);
         }
         else {
-            unset($options['rules'], $options['rules_namespace'], $options['cache_include_rules_only']);
+            unset($options['rules'], $options['cache_include_rules_only']);
         }
+
+        unset($options['rules_namespace']);
 
         return $options;
     }
@@ -2027,67 +1831,6 @@ class Mod_Cache extends Module
         $GLOBALS['wpopt_cache_runtime_suspended_layers'] = array_keys(array_filter($this->cache_runtime_suspensions));
     }
 
-    private function get_query_cache_post_criteria(int $post_id): array
-    {
-        if (!$post_id) {
-            return array();
-        }
-
-        $criteria = array(
-            'post_ids' => array((string)$post_id),
-        );
-
-        $post = get_post($post_id);
-        if (!$post instanceof \WP_Post) {
-            return $criteria;
-        }
-
-        $criteria['post_types'] = array((string)$post->post_type);
-        $criteria['authors'] = array((string)$post->post_author);
-
-        foreach (get_object_taxonomies($post->post_type) as $taxonomy) {
-            $term_ids = wp_get_object_terms($post_id, $taxonomy, array('fields' => 'ids'));
-
-            if (is_wp_error($term_ids) || empty($term_ids)) {
-                continue;
-            }
-
-            $criteria['taxonomies'][] = (string)$taxonomy;
-
-            foreach ($term_ids as $term_id) {
-                $criteria['terms'][] = (string)absint($term_id);
-            }
-        }
-
-        return $this->normalize_query_cache_criteria($criteria);
-    }
-
-    private function merge_query_cache_criteria(array $base, array $extra): array
-    {
-        foreach ($extra as $key => $values) {
-            $base[$key] = array_merge((array)($base[$key] ?? array()), (array)$values);
-        }
-
-        return $this->normalize_query_cache_criteria($base);
-    }
-
-    private function normalize_query_cache_criteria(array $criteria): array
-    {
-        $normalized = array();
-
-        foreach ($criteria as $key => $values) {
-            $values = array_values(array_unique(array_filter(array_map(static function ($value): string {
-                return sanitize_key((string)$value);
-            }, (array)$values))));
-
-            if (!empty($values)) {
-                $normalized[sanitize_key((string)$key)] = $values;
-            }
-        }
-
-        return $normalized;
-    }
-
     public function purge_static_cache_for_post(int $post_id, \WP_Post $post, bool $update): void
     {
         if ($update || wp_is_post_revision($post_id) || wp_is_post_autosave($post_id)) {
@@ -2275,20 +2018,24 @@ class Mod_Cache extends Module
 
     private function cache_flush_hooks(): void
     {
+        if ($this->option('static_pages.active')) {
+            add_action('wps_frontend_page_ready', array($this, 'purge_frontend_asset_page'), 10, 1);
+            add_action('wps_frontend_assets_invalidated', array($this, 'purge_frontend_asset_pages'), 10, 0);
+        }
         if ($this->option('wp_query.active') or $this->option('wp_db.active') or $this->option('static_pages.active')) {
 
             add_action('clean_site_cache', array($this, 'flush_cache_blog'), 10, 1); //blog_id
-            add_action('clean_network_cache', array($this, 'flush_cache_blog'), 10, 1); //network_id
+            add_action('clean_network_cache', array($this, 'flush_cache_network'), 10, 1);
         }
 
         if ($this->option('wp_query.active') && $this->dynamic_auto_purge_is_enabled('wp_query')) {
-            add_action('clean_post_cache', array($this, 'purge_query_cache_for_post_id'), 10, 1);
-            add_action('clean_page_cache', array($this, 'purge_query_cache_for_post_id'), 10, 1);
+            add_action('clean_post_cache', array($this, 'purge_query_cache_for_post_id'), 10, 2);
             add_action('clean_attachment_cache', array($this, 'purge_query_cache_for_post_id'), 10, 1);
-            add_action('clean_comment_cache', array($this, 'purge_query_cache_for_comment'), 10, 1);
+            add_action('post_updated', array($this, 'purge_query_cache_for_post_type_change'), 10, 3);
+            add_action('clean_comment_cache', array($this, 'purge_query_cache_for_comments'), 10, 0);
 
-            add_action('clean_term_cache', array($this, 'purge_query_cache_for_terms'), 10, 2);
-            add_action('clean_object_term_cache', array($this, 'purge_query_cache_for_object_terms'), 10, 1);
+            add_action('set_object_terms', array($this, 'purge_query_cache_for_post_id'), 10, 1);
+            add_action('deleted_term_relationships', array($this, 'purge_query_cache_for_post_id'), 10, 1);
             add_action('clean_taxonomy_cache', array($this, 'purge_query_cache_for_taxonomy'), 10, 1);
 
             add_action('clean_user_cache', array($this, 'purge_query_cache_for_user'), 10, 1);
@@ -2307,13 +2054,29 @@ class Mod_Cache extends Module
         }
     }
 
+    public function purge_frontend_asset_page(string $url): void
+    {
+        if (wp_parse_url($url, PHP_URL_HOST) === wp_parse_url(home_url('/'), PHP_URL_HOST)) {
+            $this->purge_static_cache_paths(array($url));
+        }
+    }
+
+    public function purge_frontend_asset_pages(): void
+    {
+        $this->flush_static_cache_layer();
+    }
+
     private function loader(): void
     {
         if ($this->option('wp_query.active')) {
+            require_once WPOPT_SUPPORTERS . 'cache/cache_dispatcher.class.php';
+            require_once WPOPT_SUPPORTERS . 'cache/cache_request_policy.class.php';
+            require_once WPOPT_SUPPORTERS . 'cache/querycache.class.php';
             QueryCache::getInstance($this->option('wp_query.lifespan', '04:00:00'), $this->layer_options('wp_query'));
         }
 
         if ($this->option('static_pages.active')) {
+            require_once WPOPT_SUPPORTERS . 'cache/staticcache.class.php';
             StaticCache::getInstance($this->option('static_pages.lifespan', self::DEFAULT_STATIC_LIFESPAN . ':00'), $this->layer_options('static_pages'));
         }
     }
@@ -2322,12 +2085,12 @@ class Mod_Cache extends Module
     {
         $fields = array(
             $this->group_setting_fields(
-                $this->setting_field(__('WP_Query Cache'), 'wp_query_cache', 'separator'),
-                $this->setting_field(__('Active', 'wpopt'), "wp_query.active", "checkbox", ['default' => true]),
-                $this->setting_field(__('Configure', 'wpopt'), "wp_query.configuration", "conf", [
+                $this->setting_field(__('WP_Query Cache', 'wp-optimizer'), 'wp_query_cache', 'separator'),
+                $this->setting_field(__('Active', 'wp-optimizer'), "wp_query.active", "checkbox", ['default' => true]),
+                $this->setting_field(__('Configure', 'wp-optimizer'), "wp_query.configuration", "conf", [
                     'parent' => 'wp_query.active',
                     'value'  => [
-                        'text' => __('Configure', 'wpopt'),
+                        'text' => __('Configure', 'wp-optimizer'),
                         'href' => wps_admin_route_url('wpopt', 'conf-cache-wp_query'),
                     ],
                 ]),
@@ -2336,29 +2099,29 @@ class Mod_Cache extends Module
 
         if ($this->can_manage_global_dropins()) {
             $fields[] = $this->group_setting_fields(
-                $this->setting_field(__('Database Query Cache'), 'db_query_cache', 'separator'),
-                $this->setting_field(__('Active', 'wpopt'), "wp_db.active", "checkbox", ['default' => true]),
-                $this->setting_field(__('Configure', 'wpopt'), "wp_db.configuration", "conf", [
+                $this->setting_field(__('Database Query Cache', 'wp-optimizer'), 'db_query_cache', 'separator'),
+                $this->setting_field(__('Active', 'wp-optimizer'), "wp_db.active", "checkbox", ['default' => true]),
+                $this->setting_field(__('Configure', 'wp-optimizer'), "wp_db.configuration", "conf", [
                     'parent' => 'wp_db.active',
                     'value'  => [
-                        'text' => __('Configure', 'wpopt'),
+                        'text' => __('Configure', 'wp-optimizer'),
                         'href' => wps_admin_route_url('wpopt', 'conf-cache-wp_db'),
                     ],
                 ]),
             );
             $fields[] = $this->group_setting_fields(
-                $this->setting_field(__('Object Cache'), 'object_cache', 'separator'),
-                $this->setting_field(__('Active', 'wpopt'), "object_cache.active", "checkbox"),
+                $this->setting_field(__('Object Cache', 'wp-optimizer'), 'object_cache', 'separator'),
+                $this->setting_field(__('Active', 'wp-optimizer'), "object_cache.active", "checkbox"),
             );
         }
 
         $fields[] = $this->group_setting_fields(
-                $this->setting_field(__('Static Pages Cache'), 'static_page_cache', 'separator'),
-                $this->setting_field(__('Active', 'wpopt'), "static_pages.active", "checkbox"),
-                $this->setting_field(__('Configure', 'wpopt'), "static_pages.configuration", "conf", [
+                $this->setting_field(__('Static Pages Cache', 'wp-optimizer'), 'static_page_cache', 'separator'),
+                $this->setting_field(__('Active', 'wp-optimizer'), "static_pages.active", "checkbox"),
+                $this->setting_field(__('Configure', 'wp-optimizer'), "static_pages.configuration", "conf", [
                     'parent' => 'static_pages.active',
                     'value'  => [
-                        'text' => __('Configure', 'wpopt'),
+                        'text' => __('Configure', 'wp-optimizer'),
                         'href' => wps_admin_route_url('wpopt', 'conf-cache-static_pages'),
                     ],
                 ]),
@@ -2370,12 +2133,12 @@ class Mod_Cache extends Module
     protected function infos(): array
     {
         return [
-            'wp_query_cache'        => __('Stores the results of WP_Query for faster retrieval on subsequent requests.', 'wpopt'),
-            'db_query_cache'        => __('Stores frequently used database queries in memory to reduce the number of queries made to the database, improving website performance.', 'wpopt') . '<br/>' .
-                __('Use Configure to set this engine lifetime, regex rules and request exclusions. WPOPT_CACHE_DB_LIFETIME can still override the generated lifetime when explicitly defined.', 'wpopt') . '<br/>' .
-                __('To enable caching also for option table paste "define(\'WPOPT_CACHE_DB_OPTIONS\', true)" in wp.config.', 'wpopt'),
-            'object_cache'          => __('Stores PHP objects in memory for fast retrieval, reducing the need to recreate objects, improving website performance. Needs Redis or Memcached to be installed.', 'wpopt'),
-            'static_page_cache'     => __('Stores static HTML pages generated from dynamic content to avoid repeated processing.', 'wpopt')
+            'wp_query_cache'        => __('Stores the results of WP_Query for faster retrieval on subsequent requests.', 'wp-optimizer'),
+            'db_query_cache'        => __('Stores frequently used database queries in memory to reduce the number of queries made to the database, improving website performance.', 'wp-optimizer') . '<br/>' .
+                __('Use Configure to set this engine lifetime, regex rules and request exclusions. WPOPT_CACHE_DB_LIFETIME can still override the generated lifetime when explicitly defined.', 'wp-optimizer') . '<br/>' .
+                __('To enable caching also for option table paste "define(\'WPOPT_CACHE_DB_OPTIONS\', true)" in wp.config.', 'wp-optimizer'),
+            'object_cache'          => __('Stores PHP objects in memory for fast retrieval, reducing the need to recreate objects, improving website performance. Needs Redis or Memcached to be installed.', 'wp-optimizer'),
+            'static_page_cache'     => __('Stores static HTML pages generated from dynamic content to avoid repeated processing.', 'wp-optimizer')
         ];
     }
 
@@ -2416,7 +2179,7 @@ class Mod_Cache extends Module
                     <div class="wpopt-cache-reset-copy">
                         <b class="wpopt-cache-reset-name"><?php echo esc_html($layer['label']); ?></b>
                         <span class="wpopt-cache-reset-size">
-                            <span><?php _e('Cache size', 'wpopt') ?></span>
+                            <span><?php _e('Cache size', 'wp-optimizer') ?></span>
                             <strong>
                                 <?php
                                 echo esc_html($this->cache_layer_size_label($layer));
@@ -2424,7 +2187,7 @@ class Mod_Cache extends Module
                             </strong>
                         </span>
                     </div>
-                    <button form="wpopt-cache-reset-action-form" class="wps wps-button wpopt-btn is-danger" type="submit" name="<?php echo esc_attr($this->action_hook); ?>" value="<?php echo esc_attr('reset_cache:' . $layer_key); ?>"><?php _e('Reset Cache', 'wpopt'); ?></button>
+                    <button form="wpopt-cache-reset-action-form" class="wps wps-button wpopt-btn is-danger" type="submit" name="<?php echo esc_attr($this->action_hook); ?>" value="<?php echo esc_attr('reset_cache:' . $layer_key); ?>"><?php _e('Reset Cache', 'wp-optimizer'); ?></button>
                 </row>
             <?php endforeach; ?>
         </div>
@@ -2435,7 +2198,7 @@ class Mod_Cache extends Module
     private function cache_layer_size_label(array $layer): string
     {
         if (!isset($layer['size']) || !is_callable($layer['size'])) {
-            return __('N/A', 'wpopt');
+            return __('N/A', 'wp-optimizer');
         }
 
         try {
@@ -2445,7 +2208,7 @@ class Mod_Cache extends Module
                 ? sprintf(
                     ' (%s %s)',
                     function_exists('number_format_i18n') ? number_format_i18n($file_count) : number_format($file_count),
-                    $file_count === 1 ? __('file', 'wpopt') : __('files', 'wpopt')
+                    $file_count === 1 ? __('file', 'wp-optimizer') : __('files', 'wp-optimizer')
                 )
                 : '';
 
@@ -2455,7 +2218,7 @@ class Mod_Cache extends Module
                 $file_count_label
             );
         } catch (\Throwable $exception) {
-            return __('N/A', 'wpopt');
+            return __('N/A', 'wp-optimizer');
         }
     }
 
@@ -2508,29 +2271,29 @@ class Mod_Cache extends Module
     public function get_configuration_page_label(string $target): string
     {
         if ($target === 'wp_query') {
-            return __('WP_Query cache configuration', 'wpopt');
+            return __('WP_Query cache configuration', 'wp-optimizer');
         }
 
         if ($target === 'wp_db') {
-            return __('Database query cache configuration', 'wpopt');
+            return __('Database query cache configuration', 'wp-optimizer');
         }
 
         if ($target === 'static_pages') {
-            return __('Static cache configuration', 'wpopt');
+            return __('Static cache configuration', 'wp-optimizer');
         }
 
-        return __('Cache configuration', 'wpopt');
+        return __('Cache configuration', 'wp-optimizer');
     }
 
     public function render_configuration_page(string $target): void
     {
         if ($this->restricted_access('settings')) {
-            echo '<block><h2>' . esc_html__('This Module is disabled for you or for your settings.', 'wpopt') . '</h2></block>';
+            echo '<block><h2>' . esc_html__('This Module is disabled for you or for your settings.', 'wp-optimizer') . '</h2></block>';
             return;
         }
 
         if (!$this->can_manage_cache_layer($target)) {
-            echo '<block><h2>' . esc_html__('Only a Multisite network administrator can manage global cache drop-ins.', 'wpopt') . '</h2></block>';
+            echo '<block><h2>' . esc_html__('Only a Multisite network administrator can manage global cache drop-ins.', 'wp-optimizer') . '</h2></block>';
             return;
         }
 
@@ -2540,7 +2303,7 @@ class Mod_Cache extends Module
         }
 
         if ($target !== 'static_pages') {
-            echo '<block><h2>' . esc_html__('Configuration not found.', 'wpopt') . '</h2></block>';
+            echo '<block><h2>' . esc_html__('Configuration not found.', 'wp-optimizer') . '</h2></block>';
             return;
         }
 
@@ -2554,24 +2317,24 @@ class Mod_Cache extends Module
         $auto_purge_content = (bool)$this->option('static_pages.auto_purge_content', true);
         $cache_admin_requests = !(bool)$this->option('static_pages.disable_admin_cache', self::DEFAULT_LAYER_DISABLE_ADMIN_CACHE);
         $user_agent_exclusions_enabled = (bool)$this->option('static_pages.user_agent_exclusions_enabled', false);
-        $user_agent_exclusions = $this->normalize_static_user_agent_exclusions($this->option('static_pages.user_agent_exclusions', $this->default_static_user_agent_exclusions()));
+        $user_agent_exclusions = $this->normalize_cache_patterns($this->option('static_pages.user_agent_exclusions', $this->default_static_user_agent_exclusions()));
         if (empty($user_agent_exclusions)) {
             $user_agent_exclusions = $this->default_static_user_agent_exclusions();
         }
         $no_cache_cookies_enabled = (bool)$this->option('static_pages.no_cache_cookies_enabled', true);
-        $no_cache_cookies = $this->normalize_static_no_cache_cookies($this->option('static_pages.no_cache_cookies', array()));
+        $no_cache_cookies = $this->normalize_cache_patterns($this->option('static_pages.no_cache_cookies', array()));
         $direct_access_enabled = (bool)$this->option('static_pages.direct_access_enabled', false);
         $direct_access_status = $this->get_static_direct_access_status((array)$this->option('static_pages', array()));
         $status_policy_options = $this->get_static_status_cache_policy_options();
         $status_cache_policy = $this->normalize_static_status_cache_policy($this->option('static_pages.status_cache_policy', $this->default_static_status_cache_policy()));
         $status_cache_policy_label = $status_cache_policy
             ? implode(', ', array_slice($status_cache_policy, 0, 4))
-            : __('No statuses selected', 'wpopt');
+            : __('No statuses selected', 'wp-optimizer');
         $ignore_query_args = !$cache_query_args;
         $user_scope_options = array(
-            'both' => __('Both', 'wpopt'),
-            'logged_in' => __('Logged in', 'wpopt'),
-            'not_logged_in' => __('Not logged in', 'wpopt'),
+            'both' => __('Both', 'wp-optimizer'),
+            'logged_in' => __('Logged in', 'wp-optimizer'),
+            'not_logged_in' => __('Not logged in', 'wp-optimizer'),
         );
         $option_name = wps($this->context)->settings->get_context();
 
@@ -2580,18 +2343,18 @@ class Mod_Cache extends Module
             <div class="wpopt-static-conf-back">
                 <a class="button button-secondary" href="<?php echo esc_url(wps_module_setting_url('wpopt', $this->slug)); ?>">
                     <span class="dashicons dashicons-arrow-left-alt2" aria-hidden="true"></span>
-                    <span class="wpopt-back-label"><?php esc_html_e('Back to Cache settings', 'wpopt'); ?></span>
+                    <span class="wpopt-back-label"><?php esc_html_e('Back to Cache settings', 'wp-optimizer'); ?></span>
                 </a>
             </div>
 
             <block class="wps-gridRow wpopt-static-rules wpopt-static-conf-section wpopt-static-toggle-section">
                 <div class="wpopt-static-rules-head">
-                    <h3><?php esc_html_e('Caching options', 'wpopt'); ?></h3>
+                    <h3><?php esc_html_e('Caching options', 'wp-optimizer'); ?></h3>
                 </div>
                 <?php if (!$static_pages_active) : ?>
                     <div class="wpopt-static-config-warning">
-                        <strong><?php esc_html_e('Static page cache is disabled.', 'wpopt'); ?></strong>
-                        <span><?php esc_html_e('These options are saved, but no pages are stored until Static pages is enabled from the main Cache settings.', 'wpopt'); ?></span>
+                        <strong><?php esc_html_e('Static page cache is disabled.', 'wp-optimizer'); ?></strong>
+                        <span><?php esc_html_e('These options are saved, but no pages are stored until Static pages is enabled from the main Cache settings.', 'wp-optimizer'); ?></span>
                     </div>
                 <?php endif; ?>
                 <form id="wps-options" action="options.php" method="post" autocapitalize="off" autocomplete="off" class="wpopt-static-toggle-form">
@@ -2600,53 +2363,53 @@ class Mod_Cache extends Module
                     <input type="hidden" name="<?php echo esc_attr("{$option_name}[change]"); ?>" value="<?php echo esc_attr($this->slug); ?>">
                     <div class="wpopt-static-toggle">
                         <span>
-                            <strong><?php esc_html_e('Lifespan', 'wpopt'); ?></strong>
-                            <small><?php esc_html_e('How long each static page cache entry remains valid. Format: hours:minutes.', 'wpopt'); ?></small>
+                            <strong><?php esc_html_e('Lifespan', 'wp-optimizer'); ?></strong>
+                            <small><?php esc_html_e('How long each static page cache entry remains valid. Format: hours:minutes.', 'wp-optimizer'); ?></small>
                         </span>
                         <div class="wpopt-static-time-control">
                             <div class="wps-time-stepper wpopt-static-time-stepper">
-                                <button class="wps-time-stepper-btn" type="button" data-wps-time-step="-1" aria-label="<?php esc_attr_e('Decrease time', 'wpopt'); ?>">-</button>
-                                <input class="wps-time-stepper-input" type="text" inputmode="numeric" pattern="[0-9]{2}:[0-9]{2}" maxlength="5" name="<?php echo esc_attr("{$option_name}[static_pages.lifespan]"); ?>" value="<?php echo esc_attr($static_lifespan); ?>" step="900" placeholder="00:00" aria-label="<?php esc_attr_e('Lifespan hours and minutes', 'wpopt'); ?>">
-                                <button class="wps-time-stepper-btn" type="button" data-wps-time-step="1" aria-label="<?php esc_attr_e('Increase time', 'wpopt'); ?>">+</button>
+                                <button class="wps-time-stepper-btn" type="button" data-wps-time-step="-1" aria-label="<?php esc_attr_e('Decrease time', 'wp-optimizer'); ?>">-</button>
+                                <input class="wps-time-stepper-input" type="text" inputmode="numeric" pattern="[0-9]{2}:[0-9]{2}" maxlength="5" name="<?php echo esc_attr("{$option_name}[static_pages.lifespan]"); ?>" value="<?php echo esc_attr($static_lifespan); ?>" step="900" placeholder="00:00" aria-label="<?php esc_attr_e('Lifespan hours and minutes', 'wp-optimizer'); ?>">
+                                <button class="wps-time-stepper-btn" type="button" data-wps-time-step="1" aria-label="<?php esc_attr_e('Increase time', 'wp-optimizer'); ?>">+</button>
                             </div>
                         </div>
                     </div>
                     <label class="wpopt-static-toggle">
                         <span>
-                            <strong><?php esc_html_e('Cache only include regex rules', 'wpopt'); ?></strong>
-                            <small><?php esc_html_e('When disabled, all eligible pages are cached and include rules only track matching pages.', 'wpopt'); ?></small>
+                            <strong><?php esc_html_e('Cache only include regex rules', 'wp-optimizer'); ?></strong>
+                            <small><?php esc_html_e('When disabled, all eligible pages are cached and include rules only track matching pages.', 'wp-optimizer'); ?></small>
                         </span>
                         <input type="hidden" name="<?php echo esc_attr("{$option_name}[static_pages.cache_include_rules_only]"); ?>" value="0">
                         <input class="wps-apple-switch" type="checkbox" name="<?php echo esc_attr("{$option_name}[static_pages.cache_include_rules_only]"); ?>" value="1" <?php checked($cache_include_rules_only); ?>>
                     </label>
                     <label class="wpopt-static-toggle">
                         <span>
-                            <strong><?php esc_html_e('Ignore query args', 'wpopt'); ?></strong>
-                            <small><?php esc_html_e('When enabled, query parameters are ignored for static cache. Search queries remain excluded.', 'wpopt'); ?></small>
+                            <strong><?php esc_html_e('Ignore query args', 'wp-optimizer'); ?></strong>
+                            <small><?php esc_html_e('When enabled, query parameters are ignored for static cache. Search queries remain excluded.', 'wp-optimizer'); ?></small>
                         </span>
                         <input type="hidden" name="<?php echo esc_attr("{$option_name}[static_pages.cache_query_args]"); ?>" value="1">
                         <input class="wps-apple-switch" type="checkbox" name="<?php echo esc_attr("{$option_name}[static_pages.cache_query_args]"); ?>" value="0" <?php checked($ignore_query_args); ?>>
                     </label>
                     <label class="wpopt-static-toggle">
                         <span>
-                            <strong><?php esc_html_e('Auto purge on content changes', 'wpopt'); ?></strong>
-                            <small><?php esc_html_e('When content changes, only related static pages are cleared instead of flushing the whole cache.', 'wpopt'); ?></small>
+                            <strong><?php esc_html_e('Auto purge on content changes', 'wp-optimizer'); ?></strong>
+                            <small><?php esc_html_e('When content changes, only related static pages are cleared instead of flushing the whole cache.', 'wp-optimizer'); ?></small>
                         </span>
                         <input type="hidden" name="<?php echo esc_attr("{$option_name}[static_pages.auto_purge_content]"); ?>" value="0">
                         <input class="wps-apple-switch" type="checkbox" name="<?php echo esc_attr("{$option_name}[static_pages.auto_purge_content]"); ?>" value="1" <?php checked($auto_purge_content); ?>>
                     </label>
                     <label class="wpopt-static-toggle">
                         <span>
-                            <strong><?php esc_html_e('Cache admin requests', 'wpopt'); ?></strong>
-                            <small><?php esc_html_e('When enabled, static PHP cache can run on WordPress admin requests. Direct access remains outside wp-admin so WordPress admin bootstraps normally.', 'wpopt'); ?></small>
+                            <strong><?php esc_html_e('Cache admin requests', 'wp-optimizer'); ?></strong>
+                            <small><?php esc_html_e('When enabled, static PHP cache can run on WordPress admin requests. Direct access remains outside wp-admin so WordPress admin bootstraps normally.', 'wp-optimizer'); ?></small>
                         </span>
                         <input type="hidden" name="<?php echo esc_attr("{$option_name}[static_pages.disable_admin_cache]"); ?>" value="1">
                         <input class="wps-apple-switch" type="checkbox" name="<?php echo esc_attr("{$option_name}[static_pages.disable_admin_cache]"); ?>" value="0" <?php checked($cache_admin_requests); ?>>
                     </label>
                     <label class="wpopt-static-toggle">
                         <span>
-                            <strong><?php esc_html_e('Direct access', 'wpopt'); ?></strong>
-                            <small><?php esc_html_e('When enabled, server rules route eligible requests to the static cache script before WordPress loads.', 'wpopt'); ?></small>
+                            <strong><?php esc_html_e('Direct access', 'wp-optimizer'); ?></strong>
+                            <small><?php esc_html_e('When enabled, server rules route eligible requests to the static cache script before WordPress loads.', 'wp-optimizer'); ?></small>
                             <?php if ($direct_access_enabled) : ?>
                                 <small class="wpopt-static-direct-status <?php echo $direct_access_status['ready'] ? 'is-ready' : 'is-warning'; ?>">
                                     <?php echo esc_html($direct_access_status['message']); ?>
@@ -2658,25 +2421,25 @@ class Mod_Cache extends Module
                     </label>
                     <label class="wpopt-static-toggle">
                         <span>
-                            <strong><?php esc_html_e('User-agent exclusions', 'wpopt'); ?></strong>
-                            <small><?php esc_html_e('When enabled, matching user agents skip static cache. Add one plain text or PHP regex pattern per line.', 'wpopt'); ?></small>
+                            <strong><?php esc_html_e('User-agent exclusions', 'wp-optimizer'); ?></strong>
+                            <small><?php esc_html_e('When enabled, matching user agents skip static cache. Add one plain text or PHP regex pattern per line.', 'wp-optimizer'); ?></small>
                         </span>
                         <input type="hidden" name="<?php echo esc_attr("{$option_name}[static_pages.user_agent_exclusions_enabled]"); ?>" value="0">
                         <input class="wps-apple-switch" type="checkbox" name="<?php echo esc_attr("{$option_name}[static_pages.user_agent_exclusions_enabled]"); ?>" value="1" <?php checked($user_agent_exclusions_enabled); ?> data-wpopt-user-agent-exclusions-toggle>
                     </label>
                     <label class="wpopt-static-toggle wpopt-static-toggle-textarea <?php echo $user_agent_exclusions_enabled ? '' : 'is-hidden'; ?>" data-wpopt-user-agent-patterns>
                         <span>
-                            <strong><?php esc_html_e('User-agent patterns', 'wpopt'); ?></strong>
-                            <small><?php esc_html_e('Examples: Googlebot, curl, /bot|crawler/i', 'wpopt'); ?></small>
+                            <strong><?php esc_html_e('User-agent patterns', 'wp-optimizer'); ?></strong>
+                            <small><?php esc_html_e('Examples: Googlebot, curl, /bot|crawler/i', 'wp-optimizer'); ?></small>
                         </span>
                         <textarea class="wps wpopt-static-textarea" name="<?php echo esc_attr("{$option_name}[static_pages.user_agent_exclusions]"); ?>" rows="4" spellcheck="false"><?php echo esc_textarea(implode(PHP_EOL, $user_agent_exclusions)); ?></textarea>
                     </label>
                     <label class="wpopt-static-toggle">
                         <span>
-                            <strong><?php esc_html_e('No caching cookies', 'wpopt'); ?></strong>
-                            <small><?php esc_html_e('When enabled, matching request cookies skip static cache. Leave the list empty to match any cookie.', 'wpopt'); ?></small>
+                            <strong><?php esc_html_e('No caching cookies', 'wp-optimizer'); ?></strong>
+                            <small><?php esc_html_e('When enabled, matching request cookies skip static cache. Leave the list empty to match any cookie.', 'wp-optimizer'); ?></small>
                             <?php if ($no_cache_cookies_enabled) : ?>
-                                <small class="wpopt-static-direct-status is-warning"><?php esc_html_e('Admin/logged-in browser visits usually carry cookies and will not populate static cache.', 'wpopt'); ?></small>
+                                <small class="wpopt-static-direct-status is-warning"><?php esc_html_e('Admin/logged-in browser visits usually carry cookies and will not populate static cache.', 'wp-optimizer'); ?></small>
                             <?php endif; ?>
                         </span>
                         <input type="hidden" name="<?php echo esc_attr("{$option_name}[static_pages.no_cache_cookies_enabled]"); ?>" value="0">
@@ -2684,17 +2447,17 @@ class Mod_Cache extends Module
                     </label>
                     <label class="wpopt-static-toggle wpopt-static-toggle-textarea <?php echo $no_cache_cookies_enabled ? '' : 'is-hidden'; ?>" data-wpopt-no-cache-cookies-patterns>
                         <span>
-                            <strong><?php esc_html_e('No caching cookie list', 'wpopt'); ?></strong>
-                            <small><?php esc_html_e('Add one cookie name or name fragment per line. Examples: wordpress_logged_in_, woocommerce_items_in_cart.', 'wpopt'); ?></small>
+                            <strong><?php esc_html_e('No caching cookie list', 'wp-optimizer'); ?></strong>
+                            <small><?php esc_html_e('Add one cookie name or name fragment per line. Examples: wordpress_logged_in_, woocommerce_items_in_cart.', 'wp-optimizer'); ?></small>
                         </span>
                         <textarea class="wps wpopt-static-textarea" name="<?php echo esc_attr("{$option_name}[static_pages.no_cache_cookies]"); ?>" rows="4" spellcheck="false"><?php echo esc_textarea(implode(PHP_EOL, $no_cache_cookies)); ?></textarea>
                     </label>
                     <label class="wpopt-static-toggle" for="wpopt-static-status-policy">
                         <span>
-                            <strong><?php esc_html_e('HTTP status cache policy', 'wpopt'); ?></strong>
-                            <small><?php esc_html_e('Choose which response status families can be stored in static cache.', 'wpopt'); ?></small>
+                            <strong><?php esc_html_e('HTTP status cache policy', 'wp-optimizer'); ?></strong>
+                            <small><?php esc_html_e('Choose which response status families can be stored in static cache.', 'wp-optimizer'); ?></small>
                         </span>
-                        <dropdown class="wps-dropdown wpopt-cache-multiselect" data-wpopt-cache-multiselect data-input-name="<?php echo esc_attr("{$option_name}[static_pages.status_cache_policy]"); ?>" data-empty-label="<?php esc_attr_e('No statuses selected', 'wpopt'); ?>">
+                        <dropdown class="wps-dropdown wpopt-cache-multiselect" data-wpopt-cache-multiselect data-input-name="<?php echo esc_attr("{$option_name}[static_pages.status_cache_policy]"); ?>" data-empty-label="<?php esc_attr_e('No statuses selected', 'wp-optimizer'); ?>">
                             <row class="wps-input__wrapper">
                                 <input id="wpopt-static-status-policy" type="hidden" value="<?php echo esc_attr(implode(',', $status_cache_policy)); ?>" autocomplete="off">
                                 <span hidden data-wpopt-cache-inputs>
@@ -2726,8 +2489,8 @@ class Mod_Cache extends Module
                     </label>
                     <label class="wpopt-static-toggle" for="wpopt-static-user-scope">
                         <span>
-                            <strong><?php esc_html_e('User cache scope', 'wpopt'); ?></strong>
-                            <small><?php esc_html_e('Choose which visitor sessions can use static page cache.', 'wpopt'); ?></small>
+                            <strong><?php esc_html_e('User cache scope', 'wp-optimizer'); ?></strong>
+                            <small><?php esc_html_e('Choose which visitor sessions can use static page cache.', 'wp-optimizer'); ?></small>
                         </span>
                         <dropdown class="wps-dropdown">
                             <row class="wps-input__wrapper">
@@ -2761,7 +2524,7 @@ class Mod_Cache extends Module
         $layer = $this->normalize_cache_layer($layer);
 
         if (!in_array($layer, self::DYNAMIC_CACHE_LAYERS, true)) {
-            echo '<block><h2>' . esc_html__('Configuration not found.', 'wpopt') . '</h2></block>';
+            echo '<block><h2>' . esc_html__('Configuration not found.', 'wp-optimizer') . '</h2></block>';
             return;
         }
 
@@ -2776,22 +2539,22 @@ class Mod_Cache extends Module
         $cache_admin_requests = $layer !== 'wp_db'
             && !(bool)$this->option("{$layer}.disable_admin_cache", self::DEFAULT_LAYER_DISABLE_ADMIN_CACHE);
         $user_agent_exclusions_enabled = (bool)$this->option("{$layer}.user_agent_exclusions_enabled", false);
-        $user_agent_exclusions = $this->normalize_static_user_agent_exclusions($this->option("{$layer}.user_agent_exclusions", $this->default_static_user_agent_exclusions()));
+        $user_agent_exclusions = $this->normalize_cache_patterns($this->option("{$layer}.user_agent_exclusions", $this->default_static_user_agent_exclusions()));
         if (empty($user_agent_exclusions)) {
             $user_agent_exclusions = $this->default_static_user_agent_exclusions();
         }
         $no_cache_cookies_enabled = (bool)$this->option("{$layer}.no_cache_cookies_enabled", true);
-        $no_cache_cookies = $this->normalize_static_no_cache_cookies($this->option("{$layer}.no_cache_cookies", array()));
+        $no_cache_cookies = $this->normalize_cache_patterns($this->option("{$layer}.no_cache_cookies", array()));
         $user_agent_exclusions_help = $this->cache_layer_supports_rules($layer)
-            ? __('When enabled, matching user agents skip this cache engine. Add one plain text or PHP regex pattern per line.', 'wpopt')
-            : __('When enabled, matching user-agent text fragments skip this cache engine. Add one text fragment per line.', 'wpopt');
+            ? __('When enabled, matching user agents skip this cache engine. Add one plain text or PHP regex pattern per line.', 'wp-optimizer')
+            : __('When enabled, matching user-agent text fragments skip this cache engine. Add one text fragment per line.', 'wp-optimizer');
         $query_type_options = $layer === 'wp_query' ? $this->get_wp_query_cache_type_options() : array();
         $query_types = $layer === 'wp_query'
-            ? $this->normalize_wp_query_cache_types($this->option('wp_query.query_types', $this->default_wp_query_cache_types()))
+            ? QueryCacheTypes::normalize($this->option('wp_query.query_types', QueryCacheTypes::DEFAULT_TYPES))
             : array();
         $query_type_labels = array_values(array_intersect_key($query_type_options, array_flip($query_types)));
         $query_type_label = empty($query_type_labels)
-            ? __('No query types selected', 'wpopt')
+            ? __('No query types selected', 'wp-optimizer')
             : implode(', ', array_slice($query_type_labels, 0, 4)) . (count($query_type_labels) > 4 ? ', ...' : '');
         $db_table_options = $layer === 'wp_db' ? $this->get_db_cache_table_options() : array();
         $db_tables = $layer === 'wp_db'
@@ -2799,7 +2562,7 @@ class Mod_Cache extends Module
             : array();
         $db_table_labels = array_values(array_intersect_key($db_table_options, array_flip($db_tables)));
         $db_table_label = empty($db_table_labels)
-            ? __('No tables selected', 'wpopt')
+            ? __('No tables selected', 'wp-optimizer')
             : implode(', ', array_slice($db_table_labels, 0, 4)) . (count($db_table_labels) > 4 ? ', ...' : '');
         $ignore_query_args = !$cache_query_args;
         $option_name = wps($this->context)->settings->get_context();
@@ -2808,18 +2571,18 @@ class Mod_Cache extends Module
             <div class="wpopt-static-conf-back">
                 <a class="button button-secondary" href="<?php echo esc_url(wps_module_setting_url('wpopt', $this->slug)); ?>">
                     <span class="dashicons dashicons-arrow-left-alt2" aria-hidden="true"></span>
-                    <span class="wpopt-back-label"><?php esc_html_e('Back to Cache settings', 'wpopt'); ?></span>
+                    <span class="wpopt-back-label"><?php esc_html_e('Back to Cache settings', 'wp-optimizer'); ?></span>
                 </a>
             </div>
 
             <block class="wps-gridRow wpopt-static-rules wpopt-static-conf-section wpopt-static-toggle-section">
                 <div class="wpopt-static-rules-head">
-                    <h3><?php echo esc_html(sprintf(__('%s options', 'wpopt'), $layer_label)); ?></h3>
+                    <h3><?php echo esc_html(sprintf(__('%s options', 'wp-optimizer'), $layer_label)); ?></h3>
                 </div>
                 <?php if (!$layer_active) : ?>
                     <div class="wpopt-static-config-warning">
-                        <strong><?php echo esc_html(sprintf(__('%s is disabled.', 'wpopt'), $layer_label)); ?></strong>
-                        <span><?php esc_html_e('These options are saved, but no entries are stored until this cache engine is enabled from the main Cache settings.', 'wpopt'); ?></span>
+                        <strong><?php echo esc_html(sprintf(__('%s is disabled.', 'wp-optimizer'), $layer_label)); ?></strong>
+                        <span><?php esc_html_e('These options are saved, but no entries are stored until this cache engine is enabled from the main Cache settings.', 'wp-optimizer'); ?></span>
                     </div>
                 <?php endif; ?>
                 <form id="wps-options" action="options.php" method="post" autocapitalize="off" autocomplete="off" class="wpopt-static-toggle-form">
@@ -2828,24 +2591,24 @@ class Mod_Cache extends Module
                     <input type="hidden" name="<?php echo esc_attr("{$option_name}[change]"); ?>" value="<?php echo esc_attr($this->slug); ?>">
                     <div class="wpopt-static-toggle">
                         <span>
-                            <strong><?php esc_html_e('Lifespan', 'wpopt'); ?></strong>
-                            <small><?php esc_html_e('How long each cache entry remains valid. Format: hours:minutes.', 'wpopt'); ?></small>
+                            <strong><?php esc_html_e('Lifespan', 'wp-optimizer'); ?></strong>
+                            <small><?php esc_html_e('How long each cache entry remains valid. Format: hours:minutes.', 'wp-optimizer'); ?></small>
                         </span>
                         <div class="wpopt-static-time-control">
                             <div class="wps-time-stepper wpopt-static-time-stepper">
-                                <button class="wps-time-stepper-btn" type="button" data-wps-time-step="-1" aria-label="<?php esc_attr_e('Decrease time', 'wpopt'); ?>">-</button>
-                                <input class="wps-time-stepper-input" type="text" inputmode="numeric" pattern="[0-9]{2}:[0-9]{2}" maxlength="5" name="<?php echo esc_attr("{$option_name}[{$layer}.lifespan]"); ?>" value="<?php echo esc_attr($lifespan); ?>" step="900" placeholder="00:00" aria-label="<?php esc_attr_e('Lifespan hours and minutes', 'wpopt'); ?>">
-                                <button class="wps-time-stepper-btn" type="button" data-wps-time-step="1" aria-label="<?php esc_attr_e('Increase time', 'wpopt'); ?>">+</button>
+                                <button class="wps-time-stepper-btn" type="button" data-wps-time-step="-1" aria-label="<?php esc_attr_e('Decrease time', 'wp-optimizer'); ?>">-</button>
+                                <input class="wps-time-stepper-input" type="text" inputmode="numeric" pattern="[0-9]{2}:[0-9]{2}" maxlength="5" name="<?php echo esc_attr("{$option_name}[{$layer}.lifespan]"); ?>" value="<?php echo esc_attr($lifespan); ?>" step="900" placeholder="00:00" aria-label="<?php esc_attr_e('Lifespan hours and minutes', 'wp-optimizer'); ?>">
+                                <button class="wps-time-stepper-btn" type="button" data-wps-time-step="1" aria-label="<?php esc_attr_e('Increase time', 'wp-optimizer'); ?>">+</button>
                             </div>
                         </div>
                     </div>
                     <?php if ($layer === 'wp_query') : ?>
                         <label class="wpopt-static-toggle" for="wpopt-query-cache-types">
                             <span>
-                                <strong><?php esc_html_e('Cached query types', 'wpopt'); ?></strong>
-                                <small><?php esc_html_e('Choose which WP_Query types can be stored by this cache engine.', 'wpopt'); ?></small>
+                                <strong><?php esc_html_e('Cached query types', 'wp-optimizer'); ?></strong>
+                                <small><?php esc_html_e('Choose which WP_Query types can be stored by this cache engine.', 'wp-optimizer'); ?></small>
                             </span>
-                            <dropdown class="wps-dropdown wpopt-cache-multiselect" data-wpopt-cache-multiselect data-input-name="<?php echo esc_attr("{$option_name}[wp_query.query_types]"); ?>" data-empty-label="<?php esc_attr_e('No query types selected', 'wpopt'); ?>">
+                            <dropdown class="wps-dropdown wpopt-cache-multiselect" data-wpopt-cache-multiselect data-input-name="<?php echo esc_attr("{$option_name}[wp_query.query_types]"); ?>" data-empty-label="<?php esc_attr_e('No query types selected', 'wp-optimizer'); ?>">
                                 <row class="wps-input__wrapper">
                                     <input id="wpopt-query-cache-types" type="hidden" value="<?php echo esc_attr(implode(',', $query_types)); ?>" autocomplete="off">
                                     <span hidden data-wpopt-cache-inputs>
@@ -2879,10 +2642,10 @@ class Mod_Cache extends Module
                     <?php if ($layer === 'wp_db') : ?>
                         <label class="wpopt-static-toggle" for="wpopt-db-cache-tables">
                             <span>
-                                <strong><?php esc_html_e('Cached database tables', 'wpopt'); ?></strong>
-                                <small><?php esc_html_e('Choose which database tables can be stored by this cache engine.', 'wpopt'); ?></small>
+                                <strong><?php esc_html_e('Cached database tables', 'wp-optimizer'); ?></strong>
+                                <small><?php esc_html_e('Choose which database tables can be stored by this cache engine.', 'wp-optimizer'); ?></small>
                             </span>
-                            <dropdown class="wps-dropdown wpopt-cache-multiselect" data-wpopt-cache-multiselect data-input-name="<?php echo esc_attr("{$option_name}[wp_db.tables]"); ?>" data-empty-label="<?php esc_attr_e('No tables selected', 'wpopt'); ?>">
+                            <dropdown class="wps-dropdown wpopt-cache-multiselect" data-wpopt-cache-multiselect data-input-name="<?php echo esc_attr("{$option_name}[wp_db.tables]"); ?>" data-empty-label="<?php esc_attr_e('No tables selected', 'wp-optimizer'); ?>">
                                 <row class="wps-input__wrapper">
                                     <input id="wpopt-db-cache-tables" type="hidden" value="<?php echo esc_attr(implode(',', $db_tables)); ?>" autocomplete="off">
                                     <span hidden data-wpopt-cache-inputs>
@@ -2916,8 +2679,8 @@ class Mod_Cache extends Module
                     <?php if ($this->cache_layer_supports_rules($layer)) : ?>
                         <label class="wpopt-static-toggle">
                             <span>
-                                <strong><?php esc_html_e('Cache only include regex rules', 'wpopt'); ?></strong>
-                                <small><?php esc_html_e('When enabled, this engine stores entries only for requests matching active include rules. Exclude rules always skip caching.', 'wpopt'); ?></small>
+                                <strong><?php esc_html_e('Cache only include regex rules', 'wp-optimizer'); ?></strong>
+                                <small><?php esc_html_e('When enabled, this engine stores entries only for requests matching active include rules. Exclude rules always skip caching.', 'wp-optimizer'); ?></small>
                             </span>
                             <input type="hidden" name="<?php echo esc_attr("{$option_name}[{$layer}.cache_include_rules_only]"); ?>" value="0">
                             <input class="wps-apple-switch" type="checkbox" name="<?php echo esc_attr("{$option_name}[{$layer}.cache_include_rules_only]"); ?>" value="1" <?php checked($cache_include_rules_only); ?>>
@@ -2925,16 +2688,16 @@ class Mod_Cache extends Module
                     <?php endif; ?>
                     <label class="wpopt-static-toggle">
                         <span>
-                            <strong><?php esc_html_e('Ignore query args', 'wpopt'); ?></strong>
-                            <small><?php esc_html_e('When enabled, request query parameters are not added to this engine cache key.', 'wpopt'); ?></small>
+                            <strong><?php esc_html_e('Ignore query args', 'wp-optimizer'); ?></strong>
+                            <small><?php esc_html_e('When enabled, request query parameters are not added to this engine cache key.', 'wp-optimizer'); ?></small>
                         </span>
                         <input type="hidden" name="<?php echo esc_attr("{$option_name}[{$layer}.cache_query_args]"); ?>" value="1">
                         <input class="wps-apple-switch" type="checkbox" name="<?php echo esc_attr("{$option_name}[{$layer}.cache_query_args]"); ?>" value="0" <?php checked($ignore_query_args); ?>>
                     </label>
                     <label class="wpopt-static-toggle">
                         <span>
-                            <strong><?php esc_html_e('Auto purge on content changes', 'wpopt'); ?></strong>
-                            <small><?php esc_html_e('When content, terms, comments or users change, this cache layer is flushed automatically.', 'wpopt'); ?></small>
+                            <strong><?php esc_html_e('Auto purge on content changes', 'wp-optimizer'); ?></strong>
+                            <small><?php esc_html_e('When content, terms, comments or users change, this cache layer is flushed automatically.', 'wp-optimizer'); ?></small>
                         </span>
                         <input type="hidden" name="<?php echo esc_attr("{$option_name}[{$layer}.auto_purge_content]"); ?>" value="0">
                         <input class="wps-apple-switch" type="checkbox" name="<?php echo esc_attr("{$option_name}[{$layer}.auto_purge_content]"); ?>" value="1" <?php checked($auto_purge_content); ?>>
@@ -2942,8 +2705,8 @@ class Mod_Cache extends Module
                     <?php if ($layer !== 'wp_db') : ?>
                         <label class="wpopt-static-toggle">
                             <span>
-                                <strong><?php esc_html_e('Cache admin requests', 'wpopt'); ?></strong>
-                                <small><?php esc_html_e('When enabled, this cache engine can run during WordPress admin requests.', 'wpopt'); ?></small>
+                                <strong><?php esc_html_e('Cache admin requests', 'wp-optimizer'); ?></strong>
+                                <small><?php esc_html_e('When enabled, this cache engine can run during WordPress admin requests.', 'wp-optimizer'); ?></small>
                             </span>
                             <input type="hidden" name="<?php echo esc_attr("{$option_name}[{$layer}.disable_admin_cache]"); ?>" value="1">
                             <input class="wps-apple-switch" type="checkbox" name="<?php echo esc_attr("{$option_name}[{$layer}.disable_admin_cache]"); ?>" value="0" <?php checked($cache_admin_requests); ?>>
@@ -2951,7 +2714,7 @@ class Mod_Cache extends Module
                     <?php endif; ?>
                     <label class="wpopt-static-toggle">
                         <span>
-                            <strong><?php esc_html_e('User-agent exclusions', 'wpopt'); ?></strong>
+                            <strong><?php esc_html_e('User-agent exclusions', 'wp-optimizer'); ?></strong>
                             <small><?php echo esc_html($user_agent_exclusions_help); ?></small>
                         </span>
                         <input type="hidden" name="<?php echo esc_attr("{$option_name}[{$layer}.user_agent_exclusions_enabled]"); ?>" value="0">
@@ -2959,23 +2722,23 @@ class Mod_Cache extends Module
                     </label>
                     <label class="wpopt-static-toggle wpopt-static-toggle-textarea <?php echo $user_agent_exclusions_enabled ? '' : 'is-hidden'; ?>" data-wpopt-user-agent-patterns>
                         <span>
-                            <strong><?php esc_html_e('User-agent patterns', 'wpopt'); ?></strong>
-                            <small><?php esc_html_e('Examples: Googlebot, curl, /bot|crawler/i', 'wpopt'); ?></small>
+                            <strong><?php esc_html_e('User-agent patterns', 'wp-optimizer'); ?></strong>
+                            <small><?php esc_html_e('Examples: Googlebot, curl, /bot|crawler/i', 'wp-optimizer'); ?></small>
                         </span>
                         <textarea class="wps wpopt-static-textarea" name="<?php echo esc_attr("{$option_name}[{$layer}.user_agent_exclusions]"); ?>" rows="4" spellcheck="false"><?php echo esc_textarea(implode(PHP_EOL, $user_agent_exclusions)); ?></textarea>
                     </label>
                     <label class="wpopt-static-toggle">
                         <span>
-                            <strong><?php esc_html_e('No caching cookies', 'wpopt'); ?></strong>
-                            <small><?php esc_html_e('When enabled, matching request cookies skip this cache engine. Leave the list empty to match any cookie.', 'wpopt'); ?></small>
+                            <strong><?php esc_html_e('No caching cookies', 'wp-optimizer'); ?></strong>
+                            <small><?php esc_html_e('When enabled, matching request cookies skip this cache engine. Leave the list empty to match any cookie.', 'wp-optimizer'); ?></small>
                         </span>
                         <input type="hidden" name="<?php echo esc_attr("{$option_name}[{$layer}.no_cache_cookies_enabled]"); ?>" value="0">
                         <input class="wps-apple-switch" type="checkbox" name="<?php echo esc_attr("{$option_name}[{$layer}.no_cache_cookies_enabled]"); ?>" value="1" <?php checked($no_cache_cookies_enabled); ?> data-wpopt-no-cache-cookies-toggle>
                     </label>
                     <label class="wpopt-static-toggle wpopt-static-toggle-textarea <?php echo $no_cache_cookies_enabled ? '' : 'is-hidden'; ?>" data-wpopt-no-cache-cookies-patterns>
                         <span>
-                            <strong><?php esc_html_e('No caching cookie list', 'wpopt'); ?></strong>
-                            <small><?php esc_html_e('Add one cookie name or name fragment per line. Examples: wordpress_logged_in_, woocommerce_items_in_cart.', 'wpopt'); ?></small>
+                            <strong><?php esc_html_e('No caching cookie list', 'wp-optimizer'); ?></strong>
+                            <small><?php esc_html_e('Add one cookie name or name fragment per line. Examples: wordpress_logged_in_, woocommerce_items_in_cart.', 'wp-optimizer'); ?></small>
                         </span>
                         <textarea class="wps wpopt-static-textarea" name="<?php echo esc_attr("{$option_name}[{$layer}.no_cache_cookies]"); ?>" rows="4" spellcheck="false"><?php echo esc_textarea(implode(PHP_EOL, $no_cache_cookies)); ?></textarea>
                     </label>
@@ -3017,40 +2780,40 @@ class Mod_Cache extends Module
         <block class="wps-gridRow wpopt-static-rules wpopt-static-conf-section" data-wpopt-static-rules-section>
             <div class="wpopt-static-rules-head">
                 <div>
-                    <h3><?php echo esc_html(sprintf(__('%s regex rules', 'wpopt'), $layer_label)); ?></h3>
-                    <p class="wpopt-muted"><?php esc_html_e('Create targeted rules for this cache engine and monitor their disk usage and cache activity.', 'wpopt'); ?></p>
+                    <h3><?php echo esc_html(sprintf(__('%s regex rules', 'wp-optimizer'), $layer_label)); ?></h3>
+                    <p class="wpopt-muted"><?php esc_html_e('Create targeted rules for this cache engine and monitor their disk usage and cache activity.', 'wp-optimizer'); ?></p>
                 </div>
-                <span class="wpopt-static-rules-mode"><?php esc_html_e('Regex mode', 'wpopt'); ?></span>
+                <span class="wpopt-static-rules-mode"><?php esc_html_e('Regex mode', 'wp-optimizer'); ?></span>
             </div>
 
             <form id="wpopt-static-conf-action-form" class="wpopt-static-rule-form" method="POST" autocapitalize="off" autocomplete="off" data-wpopt-static-rule-form>
                 <?php RequestActions::nonce_field($this->action_hook); ?>
                 <div class="wpopt-static-rule-fields">
                     <label class="wpopt-static-rule-field" for="wpopt-static-rule-name">
-                        <span><?php esc_html_e('Rule name', 'wpopt'); ?></span>
-                        <input id="wpopt-static-rule-name" class="regular-text" type="text" name="static_rule_name" value="" placeholder="<?php esc_attr_e('Listings pages', 'wpopt'); ?>">
+                        <span><?php esc_html_e('Rule name', 'wp-optimizer'); ?></span>
+                        <input id="wpopt-static-rule-name" class="regular-text" type="text" name="static_rule_name" value="" placeholder="<?php esc_attr_e('Listings pages', 'wp-optimizer'); ?>">
                     </label>
                     <label class="wpopt-static-rule-field" for="wpopt-static-rule-pattern">
-                        <span><?php esc_html_e('Regex rule', 'wpopt'); ?></span>
-                        <input id="wpopt-static-rule-pattern" class="regular-text" type="text" name="static_rule_pattern" value="" placeholder="<?php esc_attr_e('^vendita-', 'wpopt'); ?>">
+                        <span><?php esc_html_e('Regex rule', 'wp-optimizer'); ?></span>
+                        <input id="wpopt-static-rule-pattern" class="regular-text" type="text" name="static_rule_pattern" value="" placeholder="<?php esc_attr_e('^vendita-', 'wp-optimizer'); ?>">
                     </label>
                     <fieldset class="wpopt-static-mode-field">
-                        <legend><?php esc_html_e('Mode', 'wpopt'); ?></legend>
+                        <legend><?php esc_html_e('Mode', 'wp-optimizer'); ?></legend>
                         <span class="wpopt-static-mode-toggle">
                             <label>
                                 <input type="radio" name="static_rule_mode" value="include" checked>
-                                <span><?php esc_html_e('Include', 'wpopt'); ?></span>
+                                <span><?php esc_html_e('Include', 'wp-optimizer'); ?></span>
                             </label>
                             <label>
                                 <input type="radio" name="static_rule_mode" value="exclude">
-                                <span><?php esc_html_e('Exclude', 'wpopt'); ?></span>
+                                <span><?php esc_html_e('Exclude', 'wp-optimizer'); ?></span>
                             </label>
                         </span>
                     </fieldset>
                 </div>
                 <div class="wpopt-static-rule-actions">
-                    <p class="description"><?php esc_html_e('Matched against request paths such as "categoria/prodotto". Full PHP regex delimiters are supported.', 'wpopt'); ?></p>
-                    <button class="wps wps-button wpopt-btn is-info" type="submit" name="<?php echo esc_attr($this->action_hook); ?>" value="<?php echo esc_attr($add_action); ?>" data-wpopt-static-action="<?php echo esc_attr($add_action); ?>"><?php esc_html_e('Add', 'wpopt'); ?></button>
+                    <p class="description"><?php esc_html_e('Matched against request paths such as "categoria/prodotto". Full PHP regex delimiters are supported.', 'wp-optimizer'); ?></p>
+                    <button class="wps wps-button wpopt-btn is-info" type="submit" name="<?php echo esc_attr($this->action_hook); ?>" value="<?php echo esc_attr($add_action); ?>" data-wpopt-static-action="<?php echo esc_attr($add_action); ?>"><?php esc_html_e('Add', 'wp-optimizer'); ?></button>
                 </div>
             </form>
 
@@ -3060,8 +2823,8 @@ class Mod_Cache extends Module
                 </div>
             <?php else : ?>
                 <div class="wpopt-static-empty">
-                    <strong><?php _e('No regex rules configured', 'wpopt'); ?></strong>
-                    <span><?php _e('Add a rule above to start tracking disk usage, hits and misses for this cache engine.', 'wpopt'); ?></span>
+                    <strong><?php _e('No regex rules configured', 'wp-optimizer'); ?></strong>
+                    <span><?php _e('Add a rule above to start tracking disk usage, hits and misses for this cache engine.', 'wp-optimizer'); ?></span>
                 </div>
             <?php endif; ?>
         </block>
@@ -3081,7 +2844,7 @@ class Mod_Cache extends Module
             $rule_name = '<strong>' . esc_html($rule['name']) . '</strong>';
 
             if (empty($rule['active'])) {
-                $rule_name .= '<br><span class="description">' . esc_html__('Inactive', 'wpopt') . '</span>';
+                $rule_name .= '<br><span class="description">' . esc_html__('Inactive', 'wp-optimizer') . '</span>';
             }
 
             if ($layer === 'static_pages') {
@@ -3097,22 +2860,22 @@ class Mod_Cache extends Module
                 $delete_action = 'remove_cache_rule:' . $layer . ':' . $rule['id'];
             }
 
-            $actions = '<a class="button button-secondary" href="' . esc_url(RequestActions::get_url($this->action_hook, $clear_action)) . '" data-wpopt-static-action="' . esc_attr($clear_action) . '">' . esc_html__('Clear cache', 'wpopt') . '</a>';
-            $actions .= '<a class="button button-secondary" href="' . esc_url(RequestActions::get_url($this->action_hook, $reset_action)) . '" data-wpopt-static-action="' . esc_attr($reset_action) . '">' . esc_html__('Reset stats', 'wpopt') . '</a>';
-            $actions .= '<a class="button button-secondary" href="' . esc_url(RequestActions::get_url($this->action_hook, $toggle_action)) . '" data-wpopt-static-action="' . esc_attr($toggle_action) . '">' . esc_html($rule['mode'] === 'exclude' ? __('Set include', 'wpopt') : __('Set exclude', 'wpopt')) . '</a>';
-            $actions .= '<a class="button button-link-delete" href="' . esc_url(RequestActions::get_url($this->action_hook, $delete_action)) . '" data-wpopt-static-action="' . esc_attr($delete_action) . '" data-confirm="' . esc_attr__('Delete this rule and its stats?', 'wpopt') . '">' . esc_html__('Delete rule', 'wpopt') . '</a>';
+            $actions = '<a class="button button-secondary" href="' . esc_url(RequestActions::get_url($this->action_hook, $clear_action)) . '" data-wpopt-static-action="' . esc_attr($clear_action) . '">' . esc_html__('Clear cache', 'wp-optimizer') . '</a>';
+            $actions .= '<a class="button button-secondary" href="' . esc_url(RequestActions::get_url($this->action_hook, $reset_action)) . '" data-wpopt-static-action="' . esc_attr($reset_action) . '">' . esc_html__('Reset stats', 'wp-optimizer') . '</a>';
+            $actions .= '<a class="button button-secondary" href="' . esc_url(RequestActions::get_url($this->action_hook, $toggle_action)) . '" data-wpopt-static-action="' . esc_attr($toggle_action) . '">' . esc_html($rule['mode'] === 'exclude' ? __('Set include', 'wp-optimizer') : __('Set exclude', 'wp-optimizer')) . '</a>';
+            $actions .= '<a class="button button-link-delete" href="' . esc_url(RequestActions::get_url($this->action_hook, $delete_action)) . '" data-wpopt-static-action="' . esc_attr($delete_action) . '" data-confirm="' . esc_attr__('Delete this rule and its stats?', 'wp-optimizer') . '">' . esc_html__('Delete rule', 'wp-optimizer') . '</a>';
 
             $rows[] = array(
                 'rule' => $rule_name,
                 'regex' => '<code>' . esc_html($rule['pattern']) . '</code>',
-                'mode' => '<span class="wpopt-static-mode-pill is-' . esc_attr($rule['mode']) . '">' . esc_html($rule['mode'] === 'exclude' ? __('Exclude', 'wpopt') : __('Include', 'wpopt')) . '</span>',
+                'mode' => '<span class="wpopt-static-mode-pill is-' . esc_attr($rule['mode']) . '">' . esc_html($rule['mode'] === 'exclude' ? __('Exclude', 'wp-optimizer') : __('Include', 'wp-optimizer')) . '</span>',
                 'disk_space' => esc_html(size_format((int)$stats['bytes'])),
                 'files' => esc_html(number_format_i18n((int)$stats['entries'])),
                 'hits' => esc_html(number_format_i18n((int)$stats['hits'])),
                 'misses' => esc_html(number_format_i18n((int)$stats['misses'])),
                 'writes' => esc_html(number_format_i18n((int)$stats['writes'])),
                 'hit_ratio' => '<span class="wpopt-static-ratio">' . esc_html($this->format_static_rule_hit_ratio((int)$stats['hits'], (int)$stats['misses'])) . '</span>',
-                'last_activity' => $last_activity ? esc_html(wp_date(get_option('date_format') . ' ' . get_option('time_format'), $last_activity)) : esc_html__('Never', 'wpopt'),
+                'last_activity' => $last_activity ? esc_html(wp_date(get_option('date_format') . ' ' . get_option('time_format'), $last_activity)) : esc_html__('Never', 'wp-optimizer'),
                 'actions' => array(
                     'content' => $actions,
                     'class' => 'wpopt-static-row-actions',
@@ -3123,20 +2886,20 @@ class Mod_Cache extends Module
         return List_Table::generateHTML_table(array(
             'class' => 'striped wpopt-static-rules-table',
             'columns' => array(
-                'rule' => __('Rule', 'wpopt'),
-                'regex' => __('Regex', 'wpopt'),
-                'mode' => __('Mode', 'wpopt'),
-                'disk_space' => __('Disk space', 'wpopt'),
-                'files' => __('Files', 'wpopt'),
-                'hits' => __('Hits', 'wpopt'),
-                'misses' => __('Misses', 'wpopt'),
-                'writes' => __('Writes', 'wpopt'),
-                'hit_ratio' => __('Hit ratio', 'wpopt'),
-                'last_activity' => __('Last activity', 'wpopt'),
-                'actions' => __('Actions', 'wpopt'),
+                'rule' => __('Rule', 'wp-optimizer'),
+                'regex' => __('Regex', 'wp-optimizer'),
+                'mode' => __('Mode', 'wp-optimizer'),
+                'disk_space' => __('Disk space', 'wp-optimizer'),
+                'files' => __('Files', 'wp-optimizer'),
+                'hits' => __('Hits', 'wp-optimizer'),
+                'misses' => __('Misses', 'wp-optimizer'),
+                'writes' => __('Writes', 'wp-optimizer'),
+                'hit_ratio' => __('Hit ratio', 'wp-optimizer'),
+                'last_activity' => __('Last activity', 'wp-optimizer'),
+                'actions' => __('Actions', 'wp-optimizer'),
             ),
             'rows' => $rows,
-            'empty' => __('No static cache rules configured', 'wpopt'),
+            'empty' => __('No static cache rules configured', 'wp-optimizer'),
         ));
     }
 
@@ -3151,5 +2914,3 @@ class Mod_Cache extends Module
         return round(($hits / $total) * 100, 1) . '%';
     }
 }
-
-return __NAMESPACE__;

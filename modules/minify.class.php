@@ -11,23 +11,27 @@ use WPS\core\Disk;
 use WPS\core\UtilEnv;
 use WPS\modules\Module;
 use WPOptimizer\core\Compatibility;
+use WPOptimizer\modules\supporters\FrontendAssets;
+use WPOptimizer\modules\supporters\Minify_Assets;
 use WPOptimizer\modules\supporters\Minify_CSS;
 use WPOptimizer\modules\supporters\Minify_HTML;
 use WPOptimizer\modules\supporters\Minify_JS;
 
 /**
- * Module for updates handling
+ * Minify HTML and prepare local assets through a scheduled worker.
  */
 class Mod_Minify extends Module
 {
     public static ?string $name = 'Minify';
 
-    public array $scopes = array('settings', 'autoload');
 
     protected string $context = 'wpopt';
 
+    private const ASSET_BUILD_HOOK = 'wpopt_minify_asset_build';
+
     public function cleanup(array $settings = array(), array $all_settings = array()): bool
     {
+        wp_clear_scheduled_hook(self::ASSET_BUILD_HOOK);
         Disk::delete(WPOPT_STORAGE . 'minify');
 
         return true;
@@ -48,85 +52,149 @@ class Mod_Minify extends Module
             ]);
         }
 
-        if (apply_filters("wpopt_allow_minify_js", $this->option('js.active'))) {
+        $enabled = array(
+            'js' => apply_filters('wpopt_allow_minify_js', $this->option('js.active')),
+            'css' => apply_filters('wpopt_allow_minify_css', $this->option('css.active')),
+        );
+        return ($enabled['js'] || $enabled['css']) ? Minify_Assets::rewrite($buffer, $enabled, array(
+            'js' => $this->option('js.combine', false),
+            'css' => $this->option('css.combine', false),
+        ), \Closure::fromCallable(array($this, 'generated_url'))) : $buffer;
+    }
 
-            $buffer = preg_replace_callback('#<script.*src=["\']([^"\']+)["\'].*></script>#iU', function ($matches) {
-
-                list($script, $original_url) = $matches;
-
-                if (Compatibility::is_optimization_sensitive_asset($original_url)) {
-                    return $script;
-                }
-
-                if (!str_contains($original_url, 'min') and str_starts_with($original_url, wps_core()->home_url)) {
-
-                    $file_path = WPOPT_STORAGE . "minify/js/" . md5($original_url) . ".js";
-
-                    if (file_exists($file_path)) {
-
-                        $url = UtilEnv::path_to_url($file_path, true);
-                        $script = str_replace($original_url, $url, $script);
-                    }
-                    else {
-
-                        $data = Minify_JS::minify(file_get_contents(UtilEnv::url_to_path($original_url)));
-
-                        if ($data and Disk::write($file_path, $data)) {
-                            $url = UtilEnv::path_to_url($file_path, true);
-
-                            if ($url) {
-                                $script = str_replace($original_url, $url, $script);
-                            }
-                        }
-                    }
-                }
-
-                return $script;
-
-            }, $buffer);
+    /**
+     * Use ready output or enqueue a build. Null means pending and false means unavailable.
+     *
+     * @return string|false|null
+     */
+    private function generated_url(array $urls, string $type)
+    {
+        $file = $this->asset_path($urls, $type);
+        if (is_file($file)) {
+            $url = UtilEnv::path_to_url($file, true);
+            return $url !== '' ? $url : false;
         }
 
-        if (apply_filters("wpopt_allow_minify_css", $this->option('css.active'))) {
+        $bundle = count($urls) > 1;
+        if (get_transient($this->asset_skip_key($file))) { return false; }
+        foreach ($urls as $url) {
+            if ($this->local_source($url, $type) === '') { return false; }
+        }
+        $source = $bundle ? $urls : $urls[0];
+        $args = array($source, $type);
+        if (!wp_next_scheduled(self::ASSET_BUILD_HOOK, $args)) {
+            $scheduled = wp_schedule_single_event(time() + 10, self::ASSET_BUILD_HOOK, $args, true);
+            if ((is_wp_error($scheduled) || !$scheduled) && !wp_next_scheduled(self::ASSET_BUILD_HOOK, $args)) {
+                $this->report_asset_failure($urls, $type,
+                    is_wp_error($scheduled) ? $scheduled->get_error_message() : 'Cannot schedule asset minification');
+                return false;
+            }
+        }
+        return null;
+    }
 
-            $buffer = preg_replace_callback('#<link.*href=["\'\s]+([^"\']+)["\'\s]+.*/?>#iU', function ($matches) {
+    /** Use ordered bundle keys and version the corrected CSS output. */
+    private function asset_path(array $urls, string $type): string
+    {
+        $key = count($urls) > 1 ? 'bundle|' . serialize($urls) : $urls[0];
+        return WPOPT_STORAGE . 'minify/' . $type . '/' . md5(($type === 'css' ? 'css-v2|' : '') . $key) . '.' . $type;
+    }
 
-                list($script, $original_url) = $matches;
+    private function asset_skip_key(string $file): string
+    {
+        // Keep existing negative bundle records valid.
+        return 'wpopt_minify_bundle_skip_' . basename($file);
+    }
 
-                if (Compatibility::is_optimization_sensitive_asset($original_url)) {
-                    return $script;
-                }
+    /** Apply the same source policy before scheduling and before reading. */
+    private function local_source(string $url, string $type): string
+    {
+        $file = FrontendAssets::local($url);
+        return $file !== '' && strtolower(pathinfo($file, PATHINFO_EXTENSION)) === $type
+            && is_readable($file) ? $file : '';
+    }
 
-                if (!str_contains($original_url, 'min') and str_starts_with($original_url, wps_core()->home_url) and str_contains($script, 'stylesheet')) {
+    private function report_asset_failure(array $urls, string $type, string $message): void
+    {
+        foreach ($urls as $url) {
+            do_action('wpopt_minify_asset_failed', $url, $type, $message);
+        }
+    }
 
-                    $file_path = WPOPT_STORAGE . "minify/css/" . md5($original_url) . ".css";
-
-                    if (file_exists($file_path)) {
-
-                        $url = UtilEnv::path_to_url($file_path, true);
-                        $script = str_replace($original_url, $url, $script);
-                    }
-                    else {
-
-                        $original_path = UtilEnv::url_to_path($original_url);
-
-                        $data = Minify_CSS::minify(file_get_contents($original_path), ['file_path' => dirname($original_path) . '/']);
-
-                        if ($data and Disk::write($file_path, $data)) {
-                            $url = UtilEnv::path_to_url($file_path, true);
-
-                            if ($url) {
-                                $script = str_replace($original_url, $url, $script);
-                            }
-                        }
-                    }
-                }
-
-                return $script;
-
-            }, $buffer);
+    /**
+     * Resolve local input in Cron, lock without waiting, and publish complete output.
+     *
+     * @param string|string[] $original_url Source URL or ordered bundle members.
+     */
+    public function build_asset($original_url, string $type): void
+    {
+        $urls = is_array($original_url) ? array_values($original_url) : array($original_url);
+        $bundle = count($urls) > 1;
+        if (!in_array($type, array('css', 'js'), true)
+            || !apply_filters('wpopt_allow_minify_' . $type, $this->option($type . '.active'))
+            || !$urls || count($urls) > Minify_Assets::MAX_BUNDLE_FILES
+            || ($bundle && !$this->option($type . '.combine', false))) {
+            return;
+        }
+        foreach ($urls as $url) {
+            if (!is_string($url) || Compatibility::is_optimization_sensitive_asset($url)) { return; }
         }
 
-        return $buffer;
+        $file = $this->asset_path($urls, $type);
+        $lock = null;
+        $temporary = '';
+        try {
+            if (is_file($file)) { return; }
+            if (!Disk::make_path(dirname($file))) {
+                throw new \RuntimeException('Generated asset directory unavailable');
+            }
+            $lock = fopen($file . '.lock', 'c');
+            if ($lock === false) { throw new \RuntimeException('Cannot open asset generation lock'); }
+            if (!flock($lock, LOCK_EX | LOCK_NB)) { return; }
+            // Another worker may have published while this request resolved the source.
+            clearstatcache(true, $file);
+            if (is_file($file)) { return; }
+            $parts = array();
+            foreach ($urls as $url) {
+                $source = $this->local_source($url, $type);
+                if ($source === '') {
+                    throw new \RuntimeException('Minification requires a readable local ' . $type . ' file');
+                }
+                $content = file_get_contents($source);
+                if ($content === false) { throw new \RuntimeException('Cannot read minification source'); }
+                if ($bundle && $this->requires_separate_asset($content, $type)) {
+                    set_transient($this->asset_skip_key($file), true, HOUR_IN_SECONDS);
+                    return;
+                }
+                $parts[] = $type === 'js' ? Minify_JS::minify($content)
+                    : Minify_CSS::minify($content, array('source_url' => $url));
+            }
+            $data = implode($type === 'js' ? "\n;\n" : "\n", $parts);
+            $temporary = $file . '.tmp';
+            if (file_put_contents($temporary, $data, LOCK_EX) !== strlen($data) || !rename($temporary, $file)) {
+                throw new \RuntimeException('Cannot publish minified asset');
+            }
+            $temporary = '';
+        } catch (\Throwable $error) {
+            set_transient($this->asset_skip_key($file), true, HOUR_IN_SECONDS);
+            $this->report_asset_failure($urls, $type, $error->getMessage());
+        } finally {
+            if ($temporary !== '' && is_file($temporary)) { unlink($temporary); }
+            if (is_resource($lock)) {
+                flock($lock, LOCK_UN);
+                fclose($lock);
+            }
+            // Keep the lock file: unlinking it would let workers lock different inodes.
+        }
+    }
+
+    /** Keep constructs whose behavior depends on a separate source file. */
+    private function requires_separate_asset(string $content, string $type): bool
+    {
+        if ($type === 'css') {
+            return substr($content, 0, 3) === "\xEF\xBB\xBF" || preg_match('~@(?:import|namespace|charset)\b~i', $content);
+        }
+        return preg_match('~["\']use strict["\']|\b(?:currentScript|sourceURL|sourceMappingURL)\b|\bimport\s*\(|\bdocument\s*\.\s*(?:scripts|write(?:ln)?)\b|^#!~', $content) === 1;
     }
 
     /**
@@ -216,9 +284,12 @@ class Mod_Minify extends Module
         }
 
         require_once WPOPT_SUPPORTERS . '/minifier/Minify.class.php';
+        require_once WPOPT_SUPPORTERS . '/minifier/Minify_Assets.class.php';
         require_once WPOPT_SUPPORTERS . '/minifier/Minify_HTML.class.php';
         require_once WPOPT_SUPPORTERS . '/minifier/Minify_CSS.class.php';
         require_once WPOPT_SUPPORTERS . '/minifier/Minify_JS.class.php';
+
+        add_action(self::ASSET_BUILD_HOOK, array($this, 'build_asset'), 10, 2);
 
         wps('wps')->services->get('html_output_buffer')->register(
             'wpopt.minify',
@@ -231,18 +302,18 @@ class Mod_Minify extends Module
     {
         return $this->group_setting_fields(
                 $this->group_setting_fields(
-                        $this->setting_field(__('Minify HTML', 'wpopt'), "html.active", "checkbox", ['default_value' => true]),
-                        $this->setting_field(__('Remove Comments', 'wpopt'), "html.remove_comments", "checkbox", ['parent' => 'html.active']),
-                        $this->setting_field(__('Minify inline css', 'wpopt'), "html.minify_css", "checkbox", ['parent' => 'html.active', 'default_value' => true]),
-                        $this->setting_field(__('Minify inline js', 'wpopt'), "html.minify_js", "checkbox", ['parent' => 'html.active', 'default_value' => false]),
+                        $this->setting_field(__('Minify HTML', 'wp-optimizer'), "html.active", "checkbox", ['default_value' => true]),
+                        $this->setting_field(__('Remove Comments', 'wp-optimizer'), "html.remove_comments", "checkbox", ['parent' => 'html.active']),
+                        $this->setting_field(__('Minify inline css', 'wp-optimizer'), "html.minify_css", "checkbox", ['parent' => 'html.active', 'default_value' => true]),
+                        $this->setting_field(__('Minify inline js', 'wp-optimizer'), "html.minify_js", "checkbox", ['parent' => 'html.active', 'default_value' => false]),
                 ),
                 $this->group_setting_fields(
-                        $this->setting_field(__('Minify JavaScript', 'wpopt'), "js.active", "checkbox"),
-                        $this->setting_field(__('Try to combine scripts', 'wpopt'), "js.combine", "checkbox", ['parent' => 'js.active']),
+                        $this->setting_field(__('Minify JavaScript', 'wp-optimizer'), "js.active", "checkbox"),
+                        $this->setting_field(__('Try to combine scripts', 'wp-optimizer'), "js.combine", "checkbox", ['parent' => 'js.active']),
                 ),
                 $this->group_setting_fields(
-                        $this->setting_field(__('Minify CSS', 'wpopt'), "css.active", "checkbox"),
-                        $this->setting_field(__('Try to combine scripts', 'wpopt'), "css.combine", "checkbox", ['parent' => 'css.active']),
+                        $this->setting_field(__('Minify CSS', 'wp-optimizer'), "css.active", "checkbox"),
+                        $this->setting_field(__('Try to combine stylesheets', 'wp-optimizer'), "css.combine", "checkbox", ['parent' => 'css.active']),
                 )
         );
     }
@@ -253,4 +324,3 @@ class Mod_Minify extends Module
     }
 }
 
-return __NAMESPACE__;

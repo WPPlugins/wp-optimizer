@@ -36,40 +36,20 @@ class Settings
         return $res === null ? $default : $res;
     }
 
+    /** Resolve dot-separated paths and merge collection defaults at the selected node. */
     public static function get_option($settings, $setting_path, $default = false)
     {
         $setting_path = (string)$setting_path;
 
-        if ($setting_path === '') {
-            if (is_array($settings) or is_object($settings)) {
-                $settings = wp_parse_args($settings, $default);
+        // Empty or leading-dot paths select the root; split repeated dots in one pass.
+        if ($setting_path !== '' && $setting_path[0] !== '.') {
+            foreach (preg_split('/\.+/', $setting_path, -1, PREG_SPLIT_NO_EMPTY) as $slug) {
+                if (!isset($settings[$slug])) {
+                    return $default;
+                }
+
+                $settings = $settings[$slug];
             }
-
-            return $settings;
-        }
-
-        // remove consecutive dots and add a last one for while loop
-        $setting_path = preg_replace('#\.+#', '.', $setting_path);
-
-        if ($setting_path === '' or $setting_path[0] === '.') {
-            if (is_array($settings) or is_object($settings)) {
-                $settings = wp_parse_args($settings, $default);
-            }
-
-            return $settings;
-        }
-
-        foreach (explode('.', $setting_path) as $slug) {
-
-            if ($slug === '') {
-                continue;
-            }
-
-            if (!isset($settings[$slug])) {
-                return $default;
-            }
-
-            $settings = $settings[$slug];
         }
 
         if (is_array($settings) or is_object($settings)) {
@@ -278,8 +258,9 @@ class Settings
         }
 
         $tool_items = array();
+        $module_handler = wps($this->context)->moduleHandler;
 
-        foreach (wps($this->context)->moduleHandler->get_modules(array('scopes' => 'admin-page'), true) as $module) {
+        foreach ($module_handler->get_modules(array('scopes' => 'admin-page'), true) as $module) {
             $slug = sanitize_key((string)($module['slug'] ?? ''));
 
             if (!$slug) {
@@ -293,7 +274,7 @@ class Settings
             $tool_items[] = array(
                 'id'    => 'module-' . $slug,
                 'label' => (string)($module['name'] ?? $slug),
-                'icon'  => (string)($tool_icons[$slug] ?? $this->get_settings_icon($slug)),
+                'icon'  => (string)($tool_icons[$slug] ?? $module_handler->get_module_nav_icon($slug, 'tools') ?? $this->get_settings_icon($slug)),
                 'url'   => wps_admin_route_url($this->context, 'module-' . $slug),
             );
         }
@@ -339,10 +320,11 @@ class Settings
     private function build_module_setting_pages(array $scopes, bool $only_active = false): array
     {
         $pages = array();
-        $modules = wps($this->context)->moduleHandler->get_modules(array('scopes' => $scopes), $only_active);
+        $module_handler = wps($this->context)->moduleHandler;
+        $modules = $module_handler->get_modules(array('scopes' => $scopes), $only_active);
 
         foreach ($modules as $module) {
-            $object = wps($this->context)->moduleHandler->get_module_instance($module);
+            $object = $module_handler->get_module_instance($module);
 
             if (is_null($object)) {
                 continue;
@@ -351,7 +333,7 @@ class Settings
             $pages[] = array(
                 'id'          => $module['slug'],
                 'label'       => $module['name'],
-                'icon'        => $this->get_settings_icon($module['slug']),
+                'icon'        => $module_handler->get_module_nav_icon($module['slug'], 'settings') ?? $this->get_settings_icon($module['slug']),
                 'description' => $this->get_settings_description($module['slug'], $module['name']),
                 'status'      => $this->get_settings_status($module['slug']),
                 'callback'    => array($object, 'render_settings'),
